@@ -1,6 +1,6 @@
 [package]
 name = "khaymali"
-version = "0.23.0"
+version = "0.24.0"
 edition = "2021"
 description = "Khaymali Tunnel — high-performance, pure-Rust censorship-circumvention tunnel (Entry ↔ Bridge ↔ Exit) with Noise_IK, multi-carrier adaptive optimization core, session resume, adaptive FEC, cluster mesh and harsh-network intelligence."
 license = "MIT"

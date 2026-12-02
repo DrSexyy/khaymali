@@ -1,4 +1,4 @@
-//! Khaymali Tunnel v0.23.0 — library root (with resource panel + CPU hardening).
+//! Khaymali Tunnel v0.24.0 — library root (with resource panel + CPU hardening).
 //!
 //! High-performance pure-Rust censorship-circumvention tunnel.
 //! Architecture: Entry ↔ Bridge ↔ Exit with Noise_IK end-to-end encryption.

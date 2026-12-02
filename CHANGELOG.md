@@ -1,4 +1,4 @@
-## Unreleased (after v0.23.0)
+## v0.24.0 (CPU/resource hardening, resource panel, dynamic SOCKS port)
 
 Unverified: edited without a Rust toolchain. Run `cargo test --locked --lib` before use.
 

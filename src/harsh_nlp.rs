@@ -1,7 +1,8 @@
 //! Compact Fixed-Weight Micro-NLP & Harsh-Network Controller (`src/harsh_nlp.rs`).
 //!
-//! Designed specifically for stabilizing Khaymali tunnels under severe censorship,
-//! high packet loss, jitter spikes, MTU blackholes, and connection resets:
+//! Tuned for multi-regime censorship (Iran active probing + DPI resets, Russia
+//! throttling, China GFW-style resets / keyword pressure, Korea-style intermittent
+//! blocks): high packet loss, jitter spikes, MTU blackholes, and connection resets:
 //!   * **Zero external dependencies & fixed weights** (~400 lines, deterministic O(1) inference).
 //!   * Fuses numeric telemetry (`rtt_ms`, `base_rtt_ms`, `jitter_ms`, `loss_pct`,
 //!     `retransmit_pct`, `disconnects_per_min`, `big_pkt_drop_ratio`, `goodput_kbps`)
@@ -152,14 +153,14 @@ const WEIGHTS: [[f32; 9]; 6] = [
     [-2.0, -1.5, -4.0, -3.5, -2.5, -3.0, -3.0, -2.5, 2.2],
     // 1: Congested (high RTT bloat & jitter, moderate retransmit, low resets)
     [2.6, 2.2, 0.5, 1.4, -0.5, -1.0, -1.0, 0.8, -1.4],
-    // 2: LossyBurst (packet loss + retransmits + jitter)
-    [0.6, 1.4, 3.8, 3.0, 0.5, -0.5, -0.5, 0.5, -1.6],
+    // 2: LossyBurst (packet loss + retransmits + jitter) — stronger loss weight
+    [0.5, 1.5, 4.2, 3.2, 0.6, -0.4, -0.4, 0.5, -1.5],
     // 3: MtuBlackhole (big packet drop ratio + PMTU log cues)
     [0.4, 0.2, 0.8, 0.8, 0.2, 5.2, -0.5, 0.0, -1.8],
-    // 4: DpiReset (disconnect burst + RST/TLS/EOF log cues)
-    [0.2, 0.2, 0.4, 0.2, 3.6, -0.5, 4.5, 0.4, -1.9],
-    // 5: SevereThrottling (extreme RTT + high loss + disconnects + throttle cues)
-    [2.0, 1.8, 2.8, 2.2, 2.2, 0.5, 1.5, 3.8, -3.4],
+    // 4: DpiReset — more sensitive to disconnects and DPI keywords (Iran active probing)
+    [0.15, 0.15, 0.5, 0.3, 4.0, -0.4, 5.0, 0.5, -1.7],
+    // 5: SevereThrottling — fires earlier under combined high RTT + loss + throttle cues
+    [2.2, 1.9, 3.0, 2.4, 2.4, 0.6, 1.6, 4.0, -3.1],
 ];
 
 const REGIMES: [HarshRegime; 6] = [
@@ -246,35 +247,38 @@ pub fn tuning_for_regime(regime: HarshRegime, s: &TelemetrySnapshot) -> TunnelTu
             }
         }
         HarshRegime::LossyBurst => {
-            let fec = (s.loss_pct * 1.8).clamp(10.0, 35.0) as u8;
+            // Prefer KCP-FEC which the optimization core now strongly boosts under loss
+            let fec = (s.loss_pct * 2.2).clamp(15.0, 40.0) as u8;
             TunnelTuning {
-                carrier: "udp+fec".into(),
-                chunk_bytes: 4096,
-                pacing_kbps: (s.goodput_kbps * 0.9).clamp(1000.0, 60_000.0) as u32,
+                carrier: "kcp-fec".into(),
+                chunk_bytes: 3072,
+                pacing_kbps: (s.goodput_kbps * 0.85).clamp(800.0, 50_000.0) as u32,
                 fec_parity_pct: fec,
-                mtu: 1280,
+                mtu: 1240,
             }
         }
         HarshRegime::MtuBlackhole => TunnelTuning {
             carrier: "wss".into(),
-            chunk_bytes: 2048,
+            chunk_bytes: 1600,
             pacing_kbps: 0,
-            fec_parity_pct: 5,
-            mtu: 1220,
+            fec_parity_pct: 8,
+            mtu: 1200,
         },
         HarshRegime::DpiReset => TunnelTuning {
-            carrier: "ssh".into(),
-            chunk_bytes: 4096,
-            pacing_kbps: 4000,
-            fec_parity_pct: 10,
-            mtu: 1280,
+            // Camo / WSS first; better DPI resistance than plain SSH on many Iranian paths
+            carrier: "wss".into(),
+            chunk_bytes: 3072,
+            pacing_kbps: 3500,
+            fec_parity_pct: 12,
+            mtu: 1260,
         },
         HarshRegime::SevereThrottling => TunnelTuning {
-            carrier: "spoof".into(),
-            chunk_bytes: 2048,
-            pacing_kbps: 2000,
-            fec_parity_pct: 30,
-            mtu: 1240,
+            // Highest resilience: Spoof-WG + aggressive FEC
+            carrier: "spoof-wg".into(),
+            chunk_bytes: 1600,
+            pacing_kbps: 1500,
+            fec_parity_pct: 35,
+            mtu: 1200,
         },
     }
 }
@@ -300,8 +304,10 @@ impl HarshNlpController {
     pub fn new(mode: PolicyMode) -> Self {
         Self {
             mode,
-            min_confidence: 0.55,
-            rollback_lockout_secs: 180,
+            // Slightly lower threshold so harsh Iranian regimes are acted on earlier
+            min_confidence: 0.48,
+            // Shorter lockout for faster recovery after a bad action is rolled back
+            rollback_lockout_secs: 120,
             current: TunnelTuning::default(),
             previous: None,
             locked_until_unix: 0,
@@ -428,7 +434,7 @@ mod tests {
         };
         let (r_loss, _, t_loss) = ctl.classify(&lossy);
         assert_eq!(r_loss, HarshRegime::LossyBurst);
-        assert_eq!(t_loss.carrier, "udp+fec");
+        assert_eq!(t_loss.carrier, "kcp-fec");
         assert!(t_loss.fec_parity_pct >= 15);
 
         let mtu = TelemetrySnapshot {
@@ -438,7 +444,7 @@ mod tests {
         };
         let (r_mtu, _, t_mtu) = ctl.classify(&mtu);
         assert_eq!(r_mtu, HarshRegime::MtuBlackhole);
-        assert_eq!(t_mtu.mtu, 1220);
+        assert_eq!(t_mtu.mtu, 1200);
 
         let dpi = TelemetrySnapshot {
             disconnects_per_min: 14,
@@ -447,7 +453,7 @@ mod tests {
         };
         let (r_dpi, _, t_dpi) = ctl.classify(&dpi);
         assert_eq!(r_dpi, HarshRegime::DpiReset);
-        assert_eq!(t_dpi.carrier, "ssh");
+        assert_eq!(t_dpi.carrier, "wss");
     }
 
     #[test]
@@ -472,7 +478,7 @@ mod tests {
         let orig = active.current.clone();
         let d_act = active.evaluate(&harsh);
         assert!(d_act.applied);
-        assert_eq!(active.current.carrier, "udp+fec");
+        assert_eq!(active.current.carrier, "kcp-fec");
 
         // 3. Post-action degradation triggers immediate rollback + 180s lockout
         let worse = TelemetrySnapshot {

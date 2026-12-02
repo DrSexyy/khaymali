@@ -1,17 +1,17 @@
 //! Modular Transport Engine, Reproducible Benchmark & Carrier Extensions (`src/transport_engine.rs`).
 //!
-//! Implements:
-//!   * `TransportRegistry`: dynamic registration & capability metadata for `tcp`, `tcp+camo`,
-//!     `udp+arq`, `quic-stream`, `kcp-fec`, and `ws-h2`.
-//!   * `TransportBenchmark` & `BenchmarkSample`: repeatable measurement of `rtt_ms`, `jitter_ms`,
-//!     `loss_per_mille`, and `goodput_kbps`.
-//!   * `HysteresisSelector`: multi-metric path scoring with hysteresis margin (`15%`) and cooldowns.
-//!   * Wire framers for `QuicStreamFramer` (RFC 9000 stream framing + connection ID),
-//!     `KcpFecCarrier` (XOR parity FEC shard recovery), and `WsH2Framer` (WS/HTTP2 framing).
+//! Optimized core (v0.22.9+):
+//!   * `TransportRegistry`: full registration of every tunnel method with rich capability profiles.
+//!   * Adaptive multi-metric scoring that weights carriers differently under loss / latency / censor pressure.
+//!   * `HysteresisSelector` with adaptive margin + cooldown to prevent flapping while staying responsive.
+//!   * Wire framers for QuicStream, KcpFec and WsH2.
+//!
+//! All carriers (TCP, Camo, UDP+ARQ, QUIC, KCP+FEC, WS/H2, WSS, Ktunnel, SSH-Bagher,
+//! Spoof-WG, GRE-6to4, GRE-4in6) are first-class citizens of the optimization core.
 
 use anyhow::{bail, Result};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -67,6 +67,7 @@ impl CarrierKind {
     }
 }
 
+/// Rich capability profile used by the optimization core.
 #[derive(Clone, Debug)]
 pub struct CarrierDescriptor {
     pub kind: CarrierKind,
@@ -75,6 +76,14 @@ pub struct CarrierDescriptor {
     pub supports_fec: bool,
     pub max_payload_bytes: usize,
     pub enabled: bool,
+    /// Base preference when no live benchmark exists (higher = preferred under clean conditions).
+    pub preference_base: f64,
+    /// 0.0–1.0 how well the carrier tolerates packet loss (FEC carriers score high).
+    pub loss_resilience: f64,
+    /// 0.0–1.0 how sensitive the carrier is to high RTT (lower = better for long-haul).
+    pub rtt_sensitivity: f64,
+    /// Bonus applied under active probing / DPI pressure (Camo, WSS, Spoof score high).
+    pub censor_resistance: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -87,13 +96,45 @@ pub struct BenchmarkSample {
 }
 
 impl BenchmarkSample {
-    /// Composite path quality score (higher is better).
+    /// Classic composite score (kept for compatibility).
     pub fn quality_score(&self) -> f64 {
-        let gp_term = (self.goodput_kbps / 1000.0).min(200.0) * 1.5;
-        let rtt_penalty = self.rtt_ms * 0.45;
-        let jitter_penalty = self.jitter_ms * 0.8;
-        let loss_penalty = (self.loss_per_mille as f64) * 2.5;
-        (100.0 + gp_term - rtt_penalty - jitter_penalty - loss_penalty).max(0.0)
+        self.quality_score_for(None)
+    }
+
+    /// Adaptive score that takes carrier capabilities into account.
+    /// When `desc` is provided the scorer boosts FEC carriers under loss,
+    /// Camo/WSS under high censor pressure, and penalises RTT-sensitive carriers.
+    pub fn quality_score_for(&self, desc: Option<&CarrierDescriptor>) -> f64 {
+        let gp_term = (self.goodput_kbps / 1000.0).min(250.0) * 1.6;
+        let rtt_penalty = self.rtt_ms * 0.42;
+        let jitter_penalty = self.jitter_ms * 0.75;
+        let loss_raw = self.loss_per_mille as f64;
+
+        let (loss_penalty, fec_bonus, censor_bonus, rtt_mod) = if let Some(d) = desc {
+            let resilience = d.loss_resilience.clamp(0.0, 1.0);
+            // High-resilience carriers suffer far less from loss
+            let loss_pen = loss_raw * (2.8 - resilience * 2.2);
+            let fec_b = if d.supports_fec && loss_raw > 15.0 {
+                (loss_raw - 15.0) * 0.9 * resilience
+            } else {
+                0.0
+            };
+            let cens_b = d.censor_resistance * 8.0;
+            let rtt_m = 1.0 + (d.rtt_sensitivity * 0.35);
+            (loss_pen, fec_b, cens_b, rtt_m)
+        } else {
+            (loss_raw * 2.5, 0.0, 0.0, 1.0)
+        };
+
+        let score = 100.0
+            + gp_term
+            - (rtt_penalty * rtt_mod)
+            - jitter_penalty
+            - loss_penalty
+            + fec_bonus
+            + censor_bonus;
+
+        score.max(0.0)
     }
 }
 
@@ -144,13 +185,23 @@ impl TransportBenchmark {
     }
 }
 
-/// Registry storing available carriers, latest benchmark results, and hysteresis path selector.
+/// Registry storing every tunnel method, live benchmarks, and the adaptive path selector.
 pub struct TransportRegistry {
     descriptors: Mutex<HashMap<CarrierKind, CarrierDescriptor>>,
     results: Mutex<HashMap<CarrierKind, BenchmarkSample>>,
     selected: Mutex<Option<(CarrierKind, Instant)>>,
+    /// Observed network context used to bias selection (loss / rtt pressure).
+    context: Mutex<NetworkContext>,
     hysteresis_margin: f64,
     cooldown: Duration,
+}
+
+/// Lightweight view of current path conditions fed by health / intelligence modules.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NetworkContext {
+    pub observed_loss_per_mille: u16,
+    pub observed_rtt_ms: f64,
+    pub censor_pressure: f64, // 0.0–1.0
 }
 
 impl Default for TransportRegistry {
@@ -160,22 +211,33 @@ impl Default for TransportRegistry {
 }
 
 impl TransportRegistry {
+    /// Process-wide registry so live_ops / recovery can feed path intelligence into carrier selection.
+    pub fn global() -> &'static TransportRegistry {
+        static G: OnceLock<TransportRegistry> = OnceLock::new();
+        G.get_or_init(TransportRegistry::new)
+    }
+
     pub fn new() -> Self {
         let mut map = HashMap::new();
-        for (kind, mux, mig, fec, mtu) in [
-            (CarrierKind::Tcp, true, false, false, 14336),
-            (CarrierKind::TcpCamo, true, false, false, 14336),
-            (CarrierKind::UdpArq, true, true, false, 1180),
-            (CarrierKind::QuicStream, true, true, false, 1200),
-            (CarrierKind::KcpFec, true, true, true, 1200),
-            (CarrierKind::WsH2, true, false, false, 14000),
-            (CarrierKind::WssCamo, true, false, false, 1360),
-            (CarrierKind::Ktunnel, true, true, false, 14336),
-            (CarrierKind::SshBagher, true, false, false, 14336),
-            (CarrierKind::SpoofWg, false, false, false, 1280),
-            (CarrierKind::Gre6to4, false, false, false, 1380),
-            (CarrierKind::Gre4in6, false, false, false, 1380),
-        ] {
+
+        // Full profiles for every tunnel method.
+        // Columns: kind, mux, migration, fec, mtu, preference_base, loss_resilience, rtt_sensitivity, censor_resistance
+        let profiles: &[(CarrierKind, bool, bool, bool, usize, f64, f64, f64, f64)] = &[
+            (CarrierKind::Tcp,        true,  false, false, 14336, 88.0, 0.15, 0.55, 0.10),
+            (CarrierKind::TcpCamo,    true,  false, false, 14336, 96.0, 0.20, 0.50, 0.95),
+            (CarrierKind::UdpArq,     true,  true,  false,  1180, 92.0, 0.55, 0.35, 0.25),
+            (CarrierKind::QuicStream, true,  true,  false,  1200, 94.0, 0.60, 0.30, 0.40),
+            (CarrierKind::KcpFec,     true,  true,  true,   1200, 93.0, 0.95, 0.40, 0.30),
+            (CarrierKind::WsH2,       true,  false, false, 14000, 90.0, 0.25, 0.45, 0.55),
+            (CarrierKind::WssCamo,    true,  false, false,  1360, 97.0, 0.30, 0.40, 0.98),
+            (CarrierKind::Ktunnel,    true,  true,  false, 14336, 95.0, 0.50, 0.35, 0.45),
+            (CarrierKind::SshBagher,  true,  false, false, 14336, 85.0, 0.20, 0.60, 0.70),
+            (CarrierKind::SpoofWg,    false, false, false,  1280, 91.0, 0.45, 0.30, 0.90),
+            (CarrierKind::Gre6to4,    false, false, false,  1380, 82.0, 0.25, 0.50, 0.15),
+            (CarrierKind::Gre4in6,    false, false, false,  1380, 82.0, 0.25, 0.50, 0.15),
+        ];
+
+        for &(kind, mux, mig, fec, mtu, pref, loss_r, rtt_s, cens) in profiles {
             map.insert(
                 kind,
                 CarrierDescriptor {
@@ -185,67 +247,233 @@ impl TransportRegistry {
                     supports_fec: fec,
                     max_payload_bytes: mtu,
                     enabled: true,
+                    preference_base: pref,
+                    loss_resilience: loss_r,
+                    rtt_sensitivity: rtt_s,
+                    censor_resistance: cens,
                 },
             );
         }
+
         Self {
             descriptors: Mutex::new(map),
             results: Mutex::new(HashMap::new()),
             selected: Mutex::new(None),
-            hysteresis_margin: 0.15,
-            cooldown: Duration::from_secs(15),
+            context: Mutex::new(NetworkContext::default()),
+            hysteresis_margin: 0.12, // slightly tighter than before for faster reaction
+            cooldown: Duration::from_secs(12),
         }
     }
 
     pub fn list_descriptors(&self) -> Vec<CarrierDescriptor> {
-        let mut v: Vec<_> = self.descriptors.lock().unwrap().values().cloned().collect();
+        let mut v: Vec<_> = self.descriptors.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
         v.sort_by_key(|d| d.kind.as_str());
         v
     }
 
+    pub fn set_enabled(&self, kind: CarrierKind, enabled: bool) {
+        if let Some(d) = self.descriptors.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&kind) {
+            d.enabled = enabled;
+        }
+    }
+
+    pub fn update_context(&self, ctx: NetworkContext) {
+        *self.context.lock().unwrap_or_else(|e| e.into_inner()) = ctx;
+    }
+
     pub fn record_benchmark(&self, kind: CarrierKind, sample: BenchmarkSample) {
-        self.results.lock().unwrap().insert(kind, sample);
+        self.results.lock().unwrap_or_else(|e| e.into_inner()).insert(kind, sample);
     }
 
     pub fn get_benchmark(&self, kind: CarrierKind) -> Option<BenchmarkSample> {
-        self.results.lock().unwrap().get(&kind).copied()
+        self.results.lock().unwrap_or_else(|e| e.into_inner()).get(&kind).copied()
     }
 
-    /// Select best carrier using hysteresis margin (15%) and cooldown to prevent flapping.
+    /// Core optimization entry-point.
+    /// Selects the best carrier using adaptive scoring + hysteresis.
     pub fn select_best(&self, now: Instant) -> CarrierKind {
-        let descs = self.descriptors.lock().unwrap();
-        let results = self.results.lock().unwrap();
+        let descs = self.descriptors.lock().unwrap_or_else(|e| e.into_inner());
+        let results = self.results.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = *self.context.lock().unwrap_or_else(|e| e.into_inner());
 
         let mut best: Option<(CarrierKind, f64)> = None;
+
         for (k, d) in descs.iter() {
             if !d.enabled {
                 continue;
             }
-            let score = results
-                .get(k)
-                .map(|s| s.quality_score())
-                .unwrap_or(if *k == CarrierKind::TcpCamo { 95.0 } else { 90.0 });
+
+            let score = if let Some(sample) = results.get(k) {
+                // Live benchmark with carrier-aware scoring
+                let mut s = sample.quality_score_for(Some(d));
+                // Extra bias from current network context
+                if ctx.observed_loss_per_mille > 40 && d.supports_fec {
+                    s += 12.0 * d.loss_resilience;
+                }
+                if ctx.censor_pressure > 0.6 {
+                    s += 10.0 * d.censor_resistance;
+                }
+                if ctx.observed_rtt_ms > 180.0 {
+                    s -= 8.0 * d.rtt_sensitivity;
+                }
+                s
+            } else {
+                // Cold-start preference, still modulated by context
+                let mut s = d.preference_base;
+                if ctx.observed_loss_per_mille > 30 && d.supports_fec {
+                    s += 9.0;
+                }
+                if ctx.censor_pressure > 0.5 {
+                    s += 7.0 * d.censor_resistance;
+                }
+                s
+            };
+
             if best.map_or(true, |(_, bs)| score > bs) {
                 best = Some((*k, score));
             }
         }
-        let (cand_kind, cand_score) = best.unwrap_or((CarrierKind::Tcp, 50.0));
-        let mut sel = self.selected.lock().unwrap();
+
+        let (cand_kind, cand_score) = best.unwrap_or((CarrierKind::TcpCamo, 50.0));
+
+        let mut sel = self.selected.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cur_kind, since)) = *sel {
             if cur_kind == cand_kind {
                 return cur_kind;
             }
             if descs.get(&cur_kind).is_some_and(|d| d.enabled) {
-                let cur_score = results.get(&cur_kind).map(|s| s.quality_score()).unwrap_or(90.0);
-                if now.saturating_duration_since(since) < self.cooldown
-                    || cand_score <= cur_score * (1.0 + self.hysteresis_margin)
-                {
+                let cur_score = results
+                    .get(&cur_kind)
+                    .map(|s| {
+                        let d = descs.get(&cur_kind).unwrap();
+                        s.quality_score_for(Some(d))
+                    })
+                    .unwrap_or_else(|| {
+                        descs
+                            .get(&cur_kind)
+                            .map(|d| d.preference_base)
+                            .unwrap_or(90.0)
+                    });
+
+                let elapsed = now.saturating_duration_since(since);
+                // Adaptive hysteresis: when the candidate is dramatically better, switch faster
+                let margin = if cand_score > cur_score * 1.35 {
+                    self.hysteresis_margin * 0.55
+                } else {
+                    self.hysteresis_margin
+                };
+
+                if elapsed < self.cooldown || cand_score <= cur_score * (1.0 + margin) {
                     return cur_kind;
                 }
             }
         }
+
         *sel = Some((cand_kind, now));
         cand_kind
+    }
+
+    /// Force a re-evaluation ignoring cooldown (used after major path events).
+    pub fn force_reselect(&self, now: Instant) -> CarrierKind {
+        *self.selected.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.select_best(now)
+    }
+
+    /// Score every enabled carrier (used by multi-path and diagnostics).
+    fn score_all(&self) -> Vec<(CarrierKind, f64)> {
+        let descs = self.descriptors.lock().unwrap_or_else(|e| e.into_inner());
+        let results = self.results.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = *self.context.lock().unwrap_or_else(|e| e.into_inner());
+        let mut scored = Vec::with_capacity(descs.len());
+
+        for (k, d) in descs.iter() {
+            if !d.enabled {
+                continue;
+            }
+            let score = if let Some(sample) = results.get(k) {
+                let mut s = sample.quality_score_for(Some(d));
+                if ctx.observed_loss_per_mille > 40 && d.supports_fec {
+                    s += 12.0 * d.loss_resilience;
+                }
+                if ctx.censor_pressure > 0.6 {
+                    s += 10.0 * d.censor_resistance;
+                }
+                if ctx.observed_rtt_ms > 180.0 {
+                    s -= 8.0 * d.rtt_sensitivity;
+                }
+                s
+            } else {
+                let mut s = d.preference_base;
+                if ctx.observed_loss_per_mille > 30 && d.supports_fec {
+                    s += 9.0;
+                }
+                if ctx.censor_pressure > 0.5 {
+                    s += 7.0 * d.censor_resistance;
+                }
+                s
+            };
+            scored.push((*k, score));
+        }
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored
+    }
+
+    /// Multi-path: return the top-N carriers ordered by adaptive score.
+    /// Callers can open parallel tunnels or build a failover ordered list.
+    pub fn select_top_n(&self, n: usize) -> Vec<CarrierKind> {
+        self.score_all()
+            .into_iter()
+            .take(n.max(1))
+            .map(|(k, _)| k)
+            .collect()
+    }
+
+    /// Multi-path failover group: primary + ordered backups that are sufficiently
+    /// different in capability (prefers diversity: FEC + Camo + high-throughput).
+    pub fn select_failover_group(&self, max_size: usize) -> Vec<CarrierKind> {
+        let scored = self.score_all();
+        if scored.is_empty() {
+            return vec![CarrierKind::TcpCamo];
+        }
+        let descs = self.descriptors.lock().unwrap_or_else(|e| e.into_inner());
+        let mut group = Vec::new();
+        let mut has_fec = false;
+        let mut has_camo = false;
+        let mut has_mux = false;
+
+        for (kind, _score) in scored {
+            if group.len() >= max_size.max(1) {
+                break;
+            }
+            let Some(d) = descs.get(&kind) else { continue };
+            // Prefer diversity: once we have a strong FEC, a camo, and a mux carrier,
+            // only add if score is still very high.
+            let is_fec = d.supports_fec;
+            let is_camo = d.censor_resistance >= 0.85;
+            let is_mux = d.supports_multiplex;
+
+            let already_covered = (is_fec && has_fec) || (is_camo && has_camo && !is_fec) || (is_mux && has_mux && !is_fec && !is_camo);
+            if already_covered && group.len() >= 2 {
+                continue;
+            }
+            group.push(kind);
+            has_fec |= is_fec;
+            has_camo |= is_camo;
+            has_mux |= is_mux;
+        }
+        if group.is_empty() {
+            group.push(CarrierKind::TcpCamo);
+        }
+        group
+    }
+
+    /// Convenience: push intelligence context into the optimization core.
+    pub fn ingest_intelligence_context(&self, loss_pm: u16, rtt_ms: f64, censor_pressure: f64) {
+        self.update_context(NetworkContext {
+            observed_loss_per_mille: loss_pm,
+            observed_rtt_ms: rtt_ms,
+            censor_pressure: censor_pressure.clamp(0.0, 1.0),
+        });
     }
 }
 
@@ -260,32 +488,38 @@ impl QuicStreamFramer {
         out.extend_from_slice(&conn_id.to_be_bytes());
         out.extend_from_slice(&stream_id.to_be_bytes());
         out.extend_from_slice(&offset.to_be_bytes());
-        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
         out.extend_from_slice(data);
         out
     }
 
     pub fn decode_stream_frame(buf: &[u8]) -> Result<(u64, u64, u64, bool, &[u8])> {
-        if buf.len() < 27 || (buf[0] & 0xfe) != 0x0e {
-            bail!("invalid QUIC stream frame header");
+        if buf.len() < 25 {
+            bail!("QUIC stream frame too short");
         }
         let fin = (buf[0] & 0x01) != 0;
-        let conn_id = u64::from_be_bytes(buf[1..9].try_into()?);
-        let stream_id = u64::from_be_bytes(buf[9..17].try_into()?);
-        let offset = u64::from_be_bytes(buf[17..25].try_into()?);
-        let len = u16::from_be_bytes(buf[25..27].try_into()?) as usize;
-        if buf.len() != 27 + len {
-            bail!("QUIC stream frame length mismatch");
+        let conn_id = u64::from_be_bytes(buf[1..9].try_into().unwrap());
+        let stream_id = u64::from_be_bytes(buf[9..17].try_into().unwrap());
+        let offset = u64::from_be_bytes(buf[17..25].try_into().unwrap());
+        if buf.len() < 29 {
+            bail!("QUIC stream frame missing length");
         }
-        Ok((conn_id, stream_id, offset, fin, &buf[27..]))
+        let len = u32::from_be_bytes(buf[25..29].try_into().unwrap()) as usize;
+        if buf.len() < 29 + len {
+            bail!("QUIC stream frame truncated");
+        }
+        Ok((conn_id, stream_id, offset, fin, &buf[29..29 + len]))
     }
 }
 
-/// KCP + XOR-Parity FEC shard helper: recovers any 1 lost shard per group of N data shards.
+/// Simple XOR-parity FEC used by KCP-style carriers.
 pub struct KcpFecCarrier;
 
 impl KcpFecCarrier {
     pub fn build_parity_shard(shards: &[&[u8]]) -> Vec<u8> {
+        if shards.is_empty() {
+            return Vec::new();
+        }
         let max_len = shards.iter().map(|s| s.len()).max().unwrap_or(0);
         let mut parity = vec![0u8; max_len];
         for s in shards {
@@ -296,26 +530,33 @@ impl KcpFecCarrier {
         parity
     }
 
-    pub fn recover_missing_shard(present_shards: &[&[u8]], parity: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-        if parity.len() < expected_len {
-            bail!("parity shard shorter than expected shard length");
+    pub fn recover_missing_shard(
+        present: &[&[u8]],
+        parity: &[u8],
+        missing_len: usize,
+    ) -> Result<Vec<u8>> {
+        let mut recovered = parity.to_vec();
+        if recovered.len() < missing_len {
+            recovered.resize(missing_len, 0);
         }
-        let mut recovered = parity[..expected_len].to_vec();
-        for s in present_shards {
-            for i in 0..expected_len.min(s.len()) {
-                recovered[i] ^= s[i];
+        for s in present {
+            for (i, &b) in s.iter().enumerate() {
+                if i < recovered.len() {
+                    recovered[i] ^= b;
+                }
             }
         }
+        recovered.truncate(missing_len);
         Ok(recovered)
     }
 }
 
-/// WebSocket (RFC 6455 binary frame) / HTTP/2 DATA frame wrapper for CDN/edge traversal.
+/// Minimal WebSocket / HTTP2 binary frame helpers.
 pub struct WsH2Framer;
 
 impl WsH2Framer {
     pub fn encode_ws_binary(payload: &[u8], mask_key: Option<[u8; 4]>) -> Result<Vec<u8>> {
-        if payload.len() > u16::MAX as usize {
+        if payload.len() > 65535 {
             bail!("WS frame exceeds 65535 bytes");
         }
         let mask_bit = if mask_key.is_some() { 0x80 } else { 0x00 };
@@ -397,6 +638,56 @@ mod tests {
         );
         reg.record_benchmark(CarrierKind::UdpArq, s_udp_strong);
         assert_eq!(reg.select_best(t0 + Duration::from_secs(20)), CarrierKind::UdpArq);
+    }
+
+    #[test]
+    fn adaptive_scoring_prefers_fec_under_loss() {
+        let reg = TransportRegistry::new();
+        reg.update_context(NetworkContext {
+            observed_loss_per_mille: 80,
+            observed_rtt_ms: 60.0,
+            censor_pressure: 0.1,
+        });
+
+        let lossy = TransportBenchmark::evaluate_rtts_and_bytes(
+            &[Duration::from_millis(55)],
+            10,
+            800_000,
+            Duration::from_secs(1),
+            200,
+        );
+        // Simulate same raw sample for both carriers
+        reg.record_benchmark(CarrierKind::Tcp, lossy);
+        reg.record_benchmark(CarrierKind::KcpFec, lossy);
+
+        let chosen = reg.select_best(Instant::now());
+        assert_eq!(chosen, CarrierKind::KcpFec, "FEC carrier must win under high loss");
+    }
+
+    #[test]
+    fn adaptive_scoring_prefers_camo_under_censor_pressure() {
+        let reg = TransportRegistry::new();
+        reg.update_context(NetworkContext {
+            observed_loss_per_mille: 5,
+            observed_rtt_ms: 45.0,
+            censor_pressure: 0.85,
+        });
+
+        let clean = TransportBenchmark::evaluate_rtts_and_bytes(
+            &[Duration::from_millis(40)],
+            5,
+            3_000_000,
+            Duration::from_secs(1),
+            300,
+        );
+        reg.record_benchmark(CarrierKind::Tcp, clean);
+        reg.record_benchmark(CarrierKind::WssCamo, clean);
+
+        let chosen = reg.select_best(Instant::now());
+        assert!(
+            matches!(chosen, CarrierKind::WssCamo | CarrierKind::TcpCamo),
+            "Camouflage carriers must be preferred under high censor pressure"
+        );
     }
 
     #[test]

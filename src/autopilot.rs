@@ -151,10 +151,7 @@ impl State {
     }
 
     pub fn save(&self, path: &str) {
-        let tmp = format!("{path}.tmp");
-        if std::fs::write(&tmp, self.to_text()).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
+        let _ = crate::util::write_atomic(path, self.to_text().as_bytes(), 0o644);
     }
 }
 
@@ -203,22 +200,79 @@ pub fn decide(l: &Limits, st: &State, now: u64, down_secs: u64, seen_up: bool) -
 }
 
 /// Allowed carriers only; a carrier that failed within 6 h goes last.
+/// When health snapshots are provided, also ranks by composite health + intelligence score
+/// so autopilot and the tunnel's own intelligence stay paired for switching.
 pub fn order_candidates(l: &Limits, st: &State, now: u64, addrs: &[String]) -> Vec<String> {
+    order_candidates_with_health(l, st, now, addrs, &[])
+}
+
+/// Same as `order_candidates` but prefers exits that health/intelligence currently rank higher.
+pub fn order_candidates_with_health(
+    l: &Limits,
+    st: &State,
+    now: u64,
+    addrs: &[String],
+    snaps: &[crate::health::Snap],
+) -> Vec<String> {
     let mut ok: Vec<String> = addrs
         .iter()
         .filter(|a| l.allowed.is_empty() || l.allowed.iter().any(|c| c == carrier_of(a)))
         .cloned()
         .collect();
     let penalised = |a: &String| st.failed.get(a).is_some_and(|t| now.saturating_sub(*t) < PENALTY_SECS);
-    ok.sort_by_key(penalised); // stable: keeps configured order inside each group
+
+    // Quality: selectable+up first, then high intel score, then low composite health score.
+    let quality = |a: &String| -> i64 {
+        if let Some(s) = snaps.iter().find(|s| &s.addr == a) {
+            let intel = s.intel_score.unwrap_or(50.0);
+            let sel_bonus = if s.selectable && s.up { 10_000 } else if s.up { 2_000 } else { 0 };
+            let intel_term = (intel * 100.0) as i64;
+            let health_term = (10_000.0 - s.composite_score.min(9_999.0)) as i64;
+            sel_bonus + intel_term + health_term / 10
+        } else {
+            0
+        }
+    };
+
+    ok.sort_by(|a, b| {
+        let pa = penalised(a);
+        let pb = penalised(b);
+        match (pa, pb) {
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            _ => quality(b).cmp(&quality(a)), // higher quality first
+        }
+    });
     ok
 }
 
 /// Fastest first among path-test results; failures are dropped.
 pub fn rank_path_test(results: Vec<(String, Option<Duration>)>) -> Vec<String> {
-    let mut good: Vec<(String, Duration)> = results.into_iter().filter_map(|(a, r)| r.map(|d| (a, d))).collect();
-    good.sort_by(|a, b| a.1.cmp(&b.1));
-    good.into_iter().map(|(a, _)| a).collect()
+    rank_path_test_with_health(results, &[])
+}
+
+/// Path-test ranking with optional intelligence tie-break from health snaps.
+pub fn rank_path_test_with_health(
+    results: Vec<(String, Option<Duration>)>,
+    snaps: &[crate::health::Snap],
+) -> Vec<String> {
+    let mut good: Vec<(String, Duration, i64)> = results
+        .into_iter()
+        .filter_map(|(a, r)| {
+            r.map(|d| {
+                let intel_bonus = snaps
+                    .iter()
+                    .find(|s| s.addr == a)
+                    .and_then(|s| s.intel_score)
+                    .map(|sc| (sc * 2.0) as i64)
+                    .unwrap_or(0);
+                (a, d, intel_bonus)
+            })
+        })
+        .collect();
+    // Primary: lower RTT; secondary: higher intel bonus
+    good.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)));
+    good.into_iter().map(|(a, _, _)| a).collect()
 }
 
 fn traffic_total() -> i64 {
@@ -296,7 +350,9 @@ where
             }
             Verdict::Run if l.monitor_only => {}
             Verdict::Run => {
-                let cands = order_candidates(&l, &st, now, &all_addrs);
+                // Pair with live health + path intelligence so switching prefers the best exits.
+                let health_snaps = exits.snapshot();
+                let cands = order_candidates_with_health(&l, &st, now, &all_addrs, &health_snaps);
                 st.runs.push(now);
                 st.runs.retain(|&r| now.saturating_sub(r) < 86400 * 2);
                 if cands.is_empty() {
@@ -328,7 +384,8 @@ where
                         })
                         .collect();
                     st.push("path_test", &detail.join(", "));
-                    let ranked = rank_path_test(res);
+                    // Intelligence tie-break: prefer exits the path-intel already likes
+                    let ranked = rank_path_test_with_health(res, &health_snaps);
                     if ranked.is_empty() {
                         st.push("failed", "no allowed carrier got through the path test");
                         save(&st);

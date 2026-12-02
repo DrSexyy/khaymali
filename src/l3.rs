@@ -565,7 +565,7 @@ impl RoutePolicy {
     }
 
     pub fn add_route(&self, route: CidrRoute) {
-        let mut r = self.routes.lock().unwrap();
+        let mut r = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         r.push(route);
         r.sort_by(|a, b| b.prefix_len.cmp(&a.prefix_len));
     }
@@ -589,7 +589,7 @@ impl RoutePolicy {
         if !self.allow_private && is_prohibited_destination(dst, &[]) {
             bail!("L3 anti-SSRF policy blocked destination {dst}");
         }
-        let routes = self.routes.lock().unwrap();
+        let routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         Ok(routes.iter().find(|r| r.matches(dst)).map(|r| r.via_exit.clone()))
     }
 }

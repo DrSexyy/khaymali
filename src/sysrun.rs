@@ -42,7 +42,7 @@ fn record(s: String) {
     if thread_dry() {
         TL_LOG.with(|l| l.borrow_mut().push(s));
     } else {
-        LOG.lock().unwrap().push(s);
+        LOG.lock().unwrap_or_else(|e| e.into_inner()).push(s);
     }
 }
 
@@ -52,7 +52,7 @@ pub fn take_log() -> Vec<String> {
     if thread_dry() {
         return tl;
     }
-    let mut g = std::mem::take(&mut *LOG.lock().unwrap());
+    let mut g = std::mem::take(&mut *LOG.lock().unwrap_or_else(|e| e.into_inner()));
     let mut out = tl;
     out.append(&mut g);
     out
@@ -87,39 +87,88 @@ pub fn run_timeout(cmd: &[String], to: Duration) -> Out {
         record(render(cmd));
         return Out { ok: true, code: 0, stdout: String::new(), stderr: String::new() };
     }
-    let child = Command::new(&cmd[0])
+    let mut child = match Command::new(&cmd[0])
         .args(&cmd[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn();
-    let mut child = match child {
+        .spawn()
+    {
         Ok(c) => c,
-        Err(e) => return Out { ok: false, code: 127, stdout: String::new(), stderr: format!("{}: {e}", cmd[0]) },
+        Err(e) => {
+            return Out {
+                ok: false,
+                code: 127,
+                stdout: String::new(),
+                stderr: format!("{}: {e}", cmd[0]),
+            }
+        }
     };
+
+    // Drain pipes on background threads so a chatty child cannot fill the
+    // ~64 KiB kernel buffer and deadlock until the timeout kills it.
+    let stdout_h = child.stdout.take().map(|mut r| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let _ = r.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_h = child.stderr.take().map(|mut r| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let _ = r.read_to_end(&mut buf);
+            buf
+        })
+    });
+
     let start = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(st)) => break st,
             Ok(None) => {
                 if start.elapsed() > to {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Out { ok: false, code: 124, stdout: String::new(), stderr: format!("{} timed out after {:?}", cmd[0], to) };
+                    let _ = stdout_h.map(|h| h.join());
+                    let _ = stderr_h.map(|h| h.join());
+                    return Out {
+                        ok: false,
+                        code: 124,
+                        stdout: String::new(),
+                        stderr: format!("{} timed out after {:?}", cmd[0], to),
+                    };
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(e) => return Out { ok: false, code: -1, stdout: String::new(), stderr: e.to_string() },
+            Err(e) => {
+                let _ = stdout_h.map(|h| h.join());
+                let _ = stderr_h.map(|h| h.join());
+                return Out {
+                    ok: false,
+                    code: -1,
+                    stdout: String::new(),
+                    stderr: e.to_string(),
+                };
+            }
         }
-    }
-    match child.wait_with_output() {
-        Ok(o) => Out {
-            ok: o.status.success(),
-            code: o.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
-        },
-        Err(e) => Out { ok: false, code: -1, stdout: String::new(), stderr: e.to_string() },
+    };
+
+    let stdout = stdout_h
+        .and_then(|h| h.join().ok())
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let stderr = stderr_h
+        .and_then(|h| h.join().ok())
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    Out {
+        ok: status.success(),
+        code: status.code().unwrap_or(-1),
+        stdout,
+        stderr,
     }
 }
 

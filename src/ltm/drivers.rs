@@ -1,7 +1,7 @@
 //! Classic kernel tunnels via `ip` / `wg` (through sysrun).
 
 use crate::sysrun;
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use super::config::MODULES;
 
 fn cmd(args: &[&str]) -> Vec<String> {
@@ -31,6 +31,25 @@ fn stdout(args: &[&str]) -> Option<String> {
 
 pub struct TunnelDriver;
 
+/// Rejects typos before anything is torn down. Every `setup_*` starts with `ip link del dev <dev>`,
+/// so a bad address used to destroy a working tunnel and then fail to create its replacement.
+pub fn validate_args(proto: &str, local: &str, remote: &str, my_ip: &str, peer_ip: &str, mtu: u32) -> Result<()> {
+    use std::net::{IpAddr, Ipv4Addr};
+    if proto != "wireguard" {
+        local.parse::<IpAddr>().map_err(|_| anyhow!("local address '{local}' is not a valid IP"))?;
+        remote.parse::<IpAddr>().map_err(|_| anyhow!("remote address '{remote}' is not a valid IP"))?;
+    }
+    let a: Ipv4Addr = my_ip.parse().map_err(|_| anyhow!("inner local IP '{my_ip}' is not a valid IPv4"))?;
+    let b: Ipv4Addr = peer_ip.parse().map_err(|_| anyhow!("inner peer IP '{peer_ip}' is not a valid IPv4"))?;
+    if a == b {
+        bail!("inner local and peer IP must differ (both are {a})");
+    }
+    if !(576..=9000).contains(&mtu) {
+        bail!("mtu {mtu} is out of range (576-9000)");
+    }
+    Ok(())
+}
+
 impl TunnelDriver {
     pub fn ensure_modules() {
         for m in MODULES {
@@ -52,6 +71,7 @@ impl TunnelDriver {
         mtu: u32,
         port: Option<u16>,
     ) -> Result<()> {
+        validate_args(proto, local_bind, remote_ip, my_ip, peer_ip, mtu)?;
         Self::ensure_modules();
         match proto {
             "ipip" => Self::setup_simple("ipip", dev, local_bind, remote_ip, my_ip, peer_ip, mtu),
@@ -156,4 +176,26 @@ pub fn primary_ip() -> Option<String> {
             .find(|t| t.contains('/'))
             .map(|t| t.split('/').next().unwrap_or(t).to_string())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_args;
+
+    #[test]
+    fn accepts_good_and_rejects_typos() {
+        assert!(validate_args("gre", "203.0.113.1", "198.51.100.2", "10.99.1.1", "10.99.1.2", 1400).is_ok());
+        assert!(validate_args("gre", "2001:db8::1", "2001:db8::2", "10.99.1.1", "10.99.1.2", 1400).is_ok());
+        assert!(validate_args("gre", "203.0.113.1", "198.51.100.x", "10.99.1.1", "10.99.1.2", 1400).is_err());
+        assert!(validate_args("gre", "", "198.51.100.2", "10.99.1.1", "10.99.1.2", 1400).is_err());
+        assert!(validate_args("gre", "203.0.113.1", "198.51.100.2", "10.99.1.1", "10.99.1.1", 1400).is_err());
+        assert!(validate_args("gre", "203.0.113.1", "198.51.100.2", "10.99.1.300", "10.99.1.2", 1400).is_err());
+        assert!(validate_args("gre", "203.0.113.1", "198.51.100.2", "10.99.1.1", "10.99.1.2", 100).is_err());
+        assert!(validate_args("gre", "203.0.113.1", "198.51.100.2", "10.99.1.1", "10.99.1.2", 65000).is_err());
+    }
+
+    #[test]
+    fn wireguard_ignores_outer_addresses() {
+        assert!(validate_args("wireguard", "", "", "10.99.1.1", "10.99.1.2", 1380).is_ok());
+    }
 }

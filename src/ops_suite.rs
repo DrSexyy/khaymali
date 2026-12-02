@@ -75,6 +75,15 @@ impl PerfConfig {
         } else {
             hjson::write_atomic(sysctl_conf_path, conf.as_bytes())?;
         }
+        // `tcp_congestion_control=bbr` fails unless tcp_bbr is loaded, and nothing loaded it at boot,
+        // so BBR was never actually active even though "tunables applied" was reported. Load it now
+        // and on every boot (systemd-modules-load runs before systemd-sysctl).
+        if self.enable_bbr {
+            let _ = sysrun::run(&crate::v!["modprobe", "tcp_bbr"]);
+            if !sysrun::is_dry_run() {
+                let _ = hjson::write_atomic("/etc/modules-load.d/khaymali-bbr.conf", b"tcp_bbr\n");
+            }
+        }
         let mut applied = 0;
         for (k, v) in self.sysctl_pairs() {
             let o = sysrun::run(&crate::v!["sysctl", "-w", format!("{k}={v}")]);

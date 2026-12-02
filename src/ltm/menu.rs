@@ -6,7 +6,6 @@ use super::kmlight::{self, KmLightConfig};
 use super::persistence::{self, SavedTunnel};
 use super::registry::{by_id, PROTOCOLS};
 use super::cleanup::auto_cleanup;
-use crate::sysrun;
 use anyhow::Result;
 use std::io::{self, Write};
 

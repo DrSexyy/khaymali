@@ -64,7 +64,7 @@ struct PeerGuard {
 
 impl Drop for PeerGuard {
     fn drop(&mut self) {
-        let mut m = self.quota.counts.lock().unwrap();
+        let mut m = self.quota.counts.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = m.get_mut(&self.key) {
             *c = c.saturating_sub(1);
             if *c == 0 {
@@ -83,7 +83,7 @@ impl PeerQuota {
     }
 
     fn acquire(self: &Arc<Self>, peer_pub: &[u8]) -> Option<PeerGuard> {
-        let mut m = self.counts.lock().unwrap();
+        let mut m = self.counts.lock().unwrap_or_else(|e| e.into_inner());
         let entry = m.entry(peer_pub.to_vec()).or_insert(0);
         if *entry >= self.max_per_peer {
             return None;
@@ -127,6 +127,7 @@ pub async fn run(cfg: ExitCfg) -> Result<()> {
     if let Some(p) = cfg.panel.clone() {
         tokio::spawn(crate::panel::serve(p, "exit", Some(ctl.clone())));
     }
+    control::spawn_signal_handler(ctl.clone());
 
     let cfg = Arc::new(cfg);
     let replay = Arc::new(Replay::new());
@@ -234,10 +235,12 @@ pub async fn run(cfg: ExitCfg) -> Result<()> {
                     _ = ctl_k.drain_notify.notified() => break,
                     res = kl.accept() => {
                         // Transient accept error: back off and keep serving, do not kill the loop.
-                        let Some((stream, peer)) = res else {
-                            stats::log_err_rl("[exit] ktunnel accept error");
-                            sleep(Duration::from_millis(200)).await;
-                            continue;
+                        let (stream, peer) = match res {
+                            Ok(v) => v,
+                            Err(e) => {
+                                crate::util::accept_error_pause(&e).await;
+                                continue;
+                            }
                         };
                         let Ok(permit) = conn_sem_k.clone().try_acquire_owned() else {
                             continue;
@@ -268,7 +271,7 @@ pub async fn run(cfg: ExitCfg) -> Result<()> {
                     _ = ctl_w.drain_notify.notified() => break,
                     res = wl.accept() => {
                         let Ok((tcp, peer)) = res else {
-                            sleep(Duration::from_millis(200)).await;
+                            sleep(Duration::from_millis(100)).await;
                             continue;
                         };
                         let Ok(permit) = conn_sem_w.clone().try_acquire_owned() else { drop(tcp); continue; };
@@ -305,7 +308,7 @@ pub async fn run(cfg: ExitCfg) -> Result<()> {
                     _ = ctl_w.drain_notify.notified() => break,
                     res = wl.accept() => {
                         let Ok((tcp, peer)) = res else {
-                            sleep(Duration::from_millis(200)).await;
+                            sleep(Duration::from_millis(100)).await;
                             continue;
                         };
                         let Ok(permit) = conn_sem_w.clone().try_acquire_owned() else { drop(tcp); continue; };
@@ -348,10 +351,12 @@ pub async fn run(cfg: ExitCfg) -> Result<()> {
                 tokio::select! {
                     _ = ctl_u.drain_notify.notified() => break,
                     res = ul.accept() => {
-                        let Some((stream, peer)) = res else {
-                            stats::log_err_rl("[exit] udp accept error");
-                            sleep(Duration::from_millis(200)).await;
-                            continue;
+                        let (stream, peer) = match res {
+                            Ok(v) => v,
+                            Err(e) => {
+                                crate::util::accept_error_pause(&e).await;
+                                continue;
+                            }
                         };
                         let Ok(permit) = conn_sem_u.clone().try_acquire_owned() else {
                             continue;
@@ -380,14 +385,10 @@ pub async fn run(cfg: ExitCfg) -> Result<()> {
                 return Ok(());
             }
             res = l.accept() => {
-                // CRITICAL: a transient accept error (EMFILE during a disconnect/CPU storm,
-                // EINTR, network flap) must NOT kill the whole Exit process. Log, back off,
-                // and keep serving; `res?` here took the entire tunnel down on one error.
                 let (s, peer) = match res {
                     Ok(v) => v,
                     Err(e) => {
-                        stats::log_err_rl(&format!("[exit] accept: {e}"));
-                        sleep(Duration::from_millis(200)).await;
+                        crate::util::accept_error_pause(&e).await;
                         continue;
                     }
                 };

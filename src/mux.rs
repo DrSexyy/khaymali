@@ -172,6 +172,7 @@ impl ResumableMuxStream {
 
         let up = async {
             let mut buf = vec![0u8; max_chunk];
+            let mut pacer = crate::util::Pacer::new();
             loop {
                 let lim = adaptive
                     .map(|a| a.current_chunk_size().min(max_chunk))
@@ -189,10 +190,7 @@ impl ResumableMuxStream {
                     .send_from_socket(buf[..n].to_vec(), DEFAULT_SESSION_DETACH_TTL)
                     .await?;
                 if let Some(a) = adaptive {
-                    let p_us = a.current_pacing_us();
-                    if p_us > 0 {
-                        sleep(Duration::from_micros(p_us)).await;
-                    }
+                    pacer.pace(a.current_pacing_us()).await;
                 }
             }
         };
@@ -294,6 +292,7 @@ impl MuxStream {
 
         let up = async {
             let mut buf = vec![0u8; MUX_MAX_PAYLOAD];
+            let mut pacer = crate::util::Pacer::new();
             loop {
                 let lim = adaptive
                     .map(|a| a.current_chunk_size().min(MUX_MAX_PAYLOAD))
@@ -309,10 +308,7 @@ impl MuxStream {
                     .await
                     .map_err(|_| anyhow::anyhow!("mux carrier closed"))?;
                 if let Some(a) = adaptive {
-                    let p_us = a.current_pacing_us();
-                    if p_us > 0 {
-                        sleep(Duration::from_micros(p_us)).await;
-                    }
+                    pacer.pace(a.current_pacing_us()).await;
                 }
             }
         };
@@ -363,7 +359,8 @@ impl MuxStream {
 
 struct CarrierState {
     pending_syn: HashMap<u32, oneshot::Sender<bool>>,
-    pending_attach: HashMap<SessionId, oneshot::Sender<(bool, u64)>>,
+    /// session -> (epoch of the request, waiter). An ack only completes the request of the same epoch.
+    pending_attach: HashMap<SessionId, (u32, oneshot::Sender<(bool, u64)>)>,
     streams: HashMap<u32, mpsc::Sender<StreamRx>>,
     resumable_owners: HashMap<SessionId, Arc<SessionOwner>>,
 }
@@ -493,13 +490,13 @@ impl MuxCarrier {
                 };
                 match cmd {
                     CMD_SYN_OK | CMD_SYN_ERR => {
-                        let waiter = c_rd.state.lock().unwrap().pending_syn.remove(&sid);
+                        let waiter = c_rd.state.lock().unwrap_or_else(|e| e.into_inner()).pending_syn.remove(&sid);
                         if let Some(w) = waiter {
                             let _ = w.send(cmd == CMD_SYN_OK);
                         }
                     }
                     CMD_DATA => {
-                        let tx_s = c_rd.state.lock().unwrap().streams.get(&sid).cloned();
+                        let tx_s = c_rd.state.lock().unwrap_or_else(|e| e.into_inner()).streams.get(&sid).cloned();
                         if let Some(tx_s) = tx_s {
                             match tx_s.try_send(StreamRx::Data(payload.to_vec())) {
                                 Ok(()) => {}
@@ -519,13 +516,13 @@ impl MuxCarrier {
                         }
                     }
                     CMD_FIN => {
-                        let tx_s = c_rd.state.lock().unwrap().streams.remove(&sid);
+                        let tx_s = c_rd.state.lock().unwrap_or_else(|e| e.into_inner()).streams.remove(&sid);
                         if let Some(tx_s) = tx_s {
                             let _ = tx_s.try_send(StreamRx::Fin);
                         }
                     }
                     CMD_RST => {
-                        let tx_s = c_rd.state.lock().unwrap().streams.remove(&sid);
+                        let tx_s = c_rd.state.lock().unwrap_or_else(|e| e.into_inner()).streams.remove(&sid);
                         if let Some(tx_s) = tx_s {
                             let _ = tx_s.try_send(StreamRx::Rst);
                         }
@@ -543,13 +540,20 @@ impl MuxCarrier {
                             match rframe {
                                 ResumeFrame::AttachAck {
                                     session_id,
+                                    epoch: ack_epoch,
                                     peer_ack_seq,
                                     accepted,
-                                    ..
                                 } => {
-                                    let waiter =
-                                        c_rd.state.lock().unwrap().pending_attach.remove(&session_id);
-                                    if let Some(w) = waiter {
+                                    // A late ack of an older attempt (e.g. a "stale epoch" rejection)
+                                    // must not complete or fail the attempt that is waiting now.
+                                    let waiter = {
+                                        let mut st = c_rd.state.lock().unwrap_or_else(|e| e.into_inner());
+                                        match st.pending_attach.get(&session_id) {
+                                            Some((e, _)) if *e == ack_epoch => st.pending_attach.remove(&session_id),
+                                            _ => None,
+                                        }
+                                    };
+                                    if let Some((_, w)) = waiter {
                                         let _ = w.send((accepted, peer_ack_seq));
                                     }
                                 }
@@ -563,7 +567,7 @@ impl MuxCarrier {
                                     let owner = c_rd
                                         .state
                                         .lock()
-                                        .unwrap()
+                                        .unwrap_or_else(|e| e.into_inner())
                                         .resumable_owners
                                         .get(&session_id)
                                         .cloned();
@@ -583,7 +587,7 @@ impl MuxCarrier {
                                     session_id, ack, ..
                                 } => {
                                     if let Some(ow) =
-                                        c_rd.state.lock().unwrap().resumable_owners.get(&session_id)
+                                        c_rd.state.lock().unwrap_or_else(|e| e.into_inner()).resumable_owners.get(&session_id)
                                     {
                                         ow.apply_ack(ack);
                                     }
@@ -595,14 +599,14 @@ impl MuxCarrier {
                                     ..
                                 } => {
                                     if let Some(ow) =
-                                        c_rd.state.lock().unwrap().resumable_owners.get(&session_id)
+                                        c_rd.state.lock().unwrap_or_else(|e| e.into_inner()).resumable_owners.get(&session_id)
                                     {
                                         ow.apply_sack(ack, &ranges);
                                     }
                                 }
                                 ResumeFrame::SeqFin { session_id, .. } => {
                                     if let Some(ow) =
-                                        c_rd.state.lock().unwrap().resumable_owners.remove(&session_id)
+                                        c_rd.state.lock().unwrap_or_else(|e| e.into_inner()).resumable_owners.remove(&session_id)
                                     {
                                         ow.close();
                                     }
@@ -628,7 +632,7 @@ impl MuxCarrier {
                     break;
                 }
                 let busy = {
-                    let st = c_mon.state.lock().unwrap();
+                    let st = c_mon.state.lock().unwrap_or_else(|e| e.into_inner());
                     !st.streams.is_empty()
                         || !st.pending_syn.is_empty()
                         || !st.pending_attach.is_empty()
@@ -674,7 +678,7 @@ impl MuxCarrier {
     fn mark_dead(&self) {
         self.alive.store(false, Relaxed);
         self.draining.store(true, Relaxed);
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.pending_syn.clear();
         st.pending_attach.clear();
         for (_, owner) in st.resumable_owners.drain() {
@@ -685,13 +689,13 @@ impl MuxCarrier {
     }
 
     pub fn attach_resumable_owner(&self, owner: Arc<SessionOwner>) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.resumable_owners.retain(|_, o| !o.closed.load(Relaxed));
         st.resumable_owners.insert(owner.session_id, owner);
     }
 
     fn remove_stream(&self, sid: u32) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.streams.remove(&sid).is_some() {
             self.active_streams.store(st.streams.len(), Relaxed);
         }
@@ -711,7 +715,7 @@ impl MuxCarrier {
     /// every new stream picked the same "least loaded" carrier, so one carrier (and one throttled
     /// TCP connection) carried everything while the others sat idle.
     pub fn load(&self) -> usize {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.streams.len() + st.resumable_owners.values().filter(|o| !o.closed.load(Relaxed)).count()
     }
 
@@ -725,18 +729,26 @@ impl MuxCarrier {
         if !self.is_usable() {
             bail!("mux carrier not usable");
         }
+        struct AttachingGuard<'a>(&'a SessionOwner);
+        impl Drop for AttachingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set_attaching(false);
+            }
+        }
+        owner.set_attaching(true);
+        let _attaching = AttachingGuard(owner);
         let (ack_tx, ack_rx) = oneshot::channel();
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !self.alive.load(Relaxed) {
                 bail!("mux carrier closed");
             }
-            st.pending_attach.insert(owner.session_id, ack_tx);
+            st.pending_attach.insert(owner.session_id, (epoch, ack_tx));
             st.resumable_owners.retain(|_, o| !o.closed.load(Relaxed));
             st.resumable_owners.insert(owner.session_id, owner.clone());
         }
 
-        let last_ack_seq = owner.dataplane.lock().unwrap().current_ack();
+        let last_ack_seq = owner.dataplane.lock().unwrap_or_else(|e| e.into_inner()).current_ack();
         let proof = compute_resume_proof(
             &owner.resume_token,
             &owner.peer_noise_pub,
@@ -762,7 +774,7 @@ impl MuxCarrier {
             .is_err()
         {
             {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.pending_attach.remove(&owner.session_id);
                 st.resumable_owners.remove(&owner.session_id);
             }
@@ -795,13 +807,13 @@ impl MuxCarrier {
                 Ok(true)
             }
             Ok(Ok((false, _))) => {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.pending_attach.remove(&owner.session_id);
                 st.resumable_owners.remove(&owner.session_id);
                 Ok(false)
             }
             _ => {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.pending_attach.remove(&owner.session_id);
                 st.resumable_owners.remove(&owner.session_id);
                 bail!("AttachReq timeout or carrier closed")
@@ -824,6 +836,7 @@ impl MuxCarrier {
             target_addr.to_vec(),
             to_sock_tx,
         );
+        owner.set_attaching(true); // visible to the supervisor only once the first attach is in flight
         if registry.insert(owner.clone()).is_err() {
             return ResumableOpenResult::CarrierDead;
         }
@@ -857,7 +870,7 @@ impl MuxCarrier {
         let (syn_tx, syn_rx) = oneshot::channel();
         let (rx_tx, rx_rx) = mpsc::channel(STREAM_CHAN_CAP);
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !self.alive.load(Relaxed) {
                 return MuxOpenResult::CarrierDead;
             }
@@ -957,22 +970,22 @@ pub async fn serve_exit_with_registry(
         };
         match cmd {
             CMD_SYN => {
-                if streams.lock().unwrap().len() >= MUX_MAX_STREAMS_PER_CARRIER {
+                if streams.lock().unwrap_or_else(|e| e.into_inner()).len() >= MUX_MAX_STREAMS_PER_CARRIER {
                     let _ = tx.try_send(encode_frame(CMD_SYN_ERR, sid, &[]));
                     continue;
                 }
                 let (s_tx, s_rx) = mpsc::channel::<StreamRx>(STREAM_CHAN_CAP);
-                streams.lock().unwrap().insert(sid, s_tx);
+                streams.lock().unwrap_or_else(|e| e.into_inner()).insert(sid, s_tx);
                 let addr_bytes = payload.to_vec();
                 let tx_c = tx.clone();
                 let streams_c = streams.clone();
                 tokio::spawn(async move {
                     run_exit_stream(sid, addr_bytes, allow_private, tx_c, s_rx).await;
-                    streams_c.lock().unwrap().remove(&sid);
+                    streams_c.lock().unwrap_or_else(|e| e.into_inner()).remove(&sid);
                 });
             }
             CMD_DATA => {
-                let s_tx = streams.lock().unwrap().get(&sid).cloned();
+                let s_tx = streams.lock().unwrap_or_else(|e| e.into_inner()).get(&sid).cloned();
                 if let Some(s_tx) = s_tx {
                     match s_tx.try_send(StreamRx::Data(payload.to_vec())) {
                         Ok(()) => {}
@@ -981,24 +994,24 @@ pub async fn serve_exit_with_registry(
                                 tokio::time::timeout(Duration::from_secs(2), s_tx.send(item)).await,
                                 Ok(Ok(()))
                             ) {
-                                streams.lock().unwrap().remove(&sid);
+                                streams.lock().unwrap_or_else(|e| e.into_inner()).remove(&sid);
                                 let _ = tx.try_send(encode_frame(CMD_RST, sid, &[]));
                             }
                         }
                         Err(mpsc::error::TrySendError::Closed(_)) => {
-                            streams.lock().unwrap().remove(&sid);
+                            streams.lock().unwrap_or_else(|e| e.into_inner()).remove(&sid);
                         }
                     }
                 }
             }
             CMD_FIN => {
-                let s_tx = streams.lock().unwrap().remove(&sid);
+                let s_tx = streams.lock().unwrap_or_else(|e| e.into_inner()).remove(&sid);
                 if let Some(s_tx) = s_tx {
                     let _ = s_tx.try_send(StreamRx::Fin);
                 }
             }
             CMD_RST => {
-                let s_tx = streams.lock().unwrap().remove(&sid);
+                let s_tx = streams.lock().unwrap_or_else(|e| e.into_inner()).remove(&sid);
                 if let Some(s_tx) = s_tx {
                     let _ = s_tx.try_send(StreamRx::Rst);
                 }
@@ -1037,7 +1050,8 @@ pub async fn serve_exit_with_registry(
                                 &proof,
                                 binding.as_ref().map(|(t, p, c)| (t.as_slice(), p.as_slice(), *c)),
                             );
-                            if authorized.is_err() {
+                            if let Err(e) = &authorized {
+                                stats::log_err_rl(&format!("[exit] resume attach rejected: authorization failed: {e}"));
                                 let rej = ResumeFrame::AttachAck {
                                     session_id,
                                     epoch,
@@ -1047,10 +1061,11 @@ pub async fn serve_exit_with_registry(
                                 let _ = tx.try_send(encode_frame(CMD_RESUME, 0, &rej.encode()));
                                 continue;
                             }
-                            let ledger_ok = session_reg
-                                .ledger()
-                                .validate_and_record(&session_id, epoch, &proof)
-                                .is_ok();
+                            let ledger_res = session_reg.ledger().validate_and_record(&session_id, epoch, &proof);
+                            if let Err(e) = &ledger_res {
+                                stats::log_err_rl(&format!("[exit] resume attach rejected: replay ledger: {e}"));
+                            }
+                            let ledger_ok = ledger_res.is_ok();
                             if !ledger_ok {
                                 let rej = ResumeFrame::AttachAck {
                                     session_id,
@@ -1085,7 +1100,7 @@ pub async fn serve_exit_with_registry(
                                         }
                                     });
                                     let peer_ack =
-                                        existing.dataplane.lock().unwrap().current_ack();
+                                        existing.dataplane.lock().unwrap_or_else(|e| e.into_inner()).current_ack();
                                     let ack_msg = ResumeFrame::AttachAck {
                                         session_id,
                                         epoch,
@@ -1130,7 +1145,12 @@ pub async fn serve_exit_with_registry(
                                     .await
                                     {
                                         Ok(Ok(t)) => t,
-                                        _ => {
+                                        other => {
+                                            let why = match &other {
+                                                Ok(Err(e)) => e.to_string(),
+                                                _ => "timeout".to_string(),
+                                            };
+                                            stats::log_err_rl(&format!("[exit] resume attach rejected: target connect failed: {why}"));
                                             let rej = ResumeFrame::AttachAck {
                                                 session_id,
                                                 epoch,
@@ -1279,7 +1299,7 @@ pub async fn serve_exit_with_registry(
         }
     }
 
-    streams.lock().unwrap().clear();
+    streams.lock().unwrap_or_else(|e| e.into_inner()).clear();
     drop(tx);
     writer.abort();
     let _ = writer.await;

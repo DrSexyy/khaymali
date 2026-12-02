@@ -550,7 +550,7 @@ def run_tui(stdscr, store: DataStore):
 
         # ---- Top Header Bar ----
         safe_add(stdscr, 1, 2, "■", c_red)
-        ver = store.status.get("version", "0.16.0")
+        ver = store.status.get("version") or "unknown"
         safe_add(stdscr, 1, 4, f"KHAYMALI TUNNEL v{ver}", c_bold)
         host_lbl = store.hostname
         safe_add(stdscr, 1, w - len(host_lbl) - 3, host_lbl, c_dim)

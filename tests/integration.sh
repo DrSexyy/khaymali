@@ -92,7 +92,11 @@ KHAYMALI_KEY=$EXSK bg "$B" exit --listen 127.0.0.1:4443 --allow "$ENPK" --allow-
 KHAYMALI_KEY=$ENSK bg "$B" entry --socks 127.0.0.1:1082 --exit-pub "$EXPK" --bridge-listen 127.0.0.1:4444 --allow-bridge "$BRPK" --pool 4 2>entry2.log
 sleep 0.5
 KHAYMALI_KEY=$BRSK bg "$B" bridge --entry 127.0.0.1:4444 --entry-pub "$ENPK" --exit 127.0.0.1:4443 --camo-secret "$CAMO" --camo-sni decoy.test --pool 4 2>bridge2.log
-sleep 2
+# wait until the bridge has really connected (a fixed sleep made this step fail on slow or impaired paths)
+for _w in $(seq 1 120); do
+  timeout 10 curl -s -m 8 --socks5-hostname 127.0.0.1:1082 http://127.0.0.1:8000/index.html 2>/dev/null | grep -q DECOY-SITE && break
+  sleep 0.5
+done
 SPEED=$(dl 1082); echo "  speed ~ $(awk -v s="${SPEED:-0}" 'BEGIN{printf "%d", s/1000000}') MB/s (loopback, camouflaged, via bridge)"
 check "download through bridge+camouflage intact" "$([ "$(sha got.1082)" = "$(sha file.bin)" ] && echo yes || echo no)"
 OKS=""; for i in $(seq 1 15); do timeout 20 curl -s --socks5-hostname 127.0.0.1:1082 http://127.0.0.1:8000/index.html | grep -q DECOY-SITE && OKS="$OKS."; done

@@ -411,7 +411,7 @@ pub struct UserSessionGuard {
 
 impl Drop for UserSessionGuard {
     fn drop(&mut self) {
-        self.state.users.lock().unwrap().remove(&self.id);
+        self.state.users.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
     }
 }
 
@@ -461,7 +461,7 @@ impl ForwardState {
         let id = self.next_user_id.fetch_add(1, Relaxed);
         let up = Arc::new(AtomicU64::new(0));
         let down = Arc::new(AtomicU64::new(0));
-        self.users.lock().unwrap().insert(
+        self.users.lock().unwrap_or_else(|e| e.into_inner()).insert(
             id,
             ActiveUserEntry {
                 peer: peer.to_string(),
@@ -480,7 +480,7 @@ impl ForwardState {
     }
 
     pub fn snapshot(&self) -> ForwardSnap {
-        let users_map = self.users.lock().unwrap();
+        let users_map = self.users.lock().unwrap_or_else(|e| e.into_inner());
         let mut active_users: Vec<ActiveUserSnap> = users_map
             .values()
             .map(|u| ActiveUserSnap {
@@ -533,12 +533,12 @@ impl ForwardRegistry {
 
     pub fn register(&self, spec: ForwardSpec) -> Arc<ForwardState> {
         let st = ForwardState::new(spec);
-        self.entries.lock().unwrap().push(st.clone());
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).push(st.clone());
         st
     }
 
     pub fn remove_by_port(&self, port_label: &str) -> usize {
-        let mut list = self.entries.lock().unwrap();
+        let mut list = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let before = list.len();
         list.retain(|f| {
             if f.spec.raw_port == port_label {
@@ -554,7 +554,7 @@ impl ForwardRegistry {
     pub fn snapshot(&self) -> Vec<ForwardSnap> {
         self.entries
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .map(|s| s.snapshot())
             .collect()
@@ -641,6 +641,7 @@ async fn pipe_forwarded_inner(
             lw.send(&hdr).await?;
         }
         let mut buf = vec![0u8; CHUNK];
+        let mut pacer = crate::util::Pacer::new();
         loop {
             if fwd.quota_reached() || !fwd.enabled.load(Relaxed) {
                 let _ = lw.send(&[]).await;
@@ -670,10 +671,7 @@ async fn pipe_forwarded_inner(
             user.bytes_up.fetch_add(n64, Relaxed);
             lw.send(&buf[..n]).await?;
             if let Some(a) = adaptive {
-                let p_us = a.current_pacing_us();
-                if p_us > 0 {
-                    sleep(Duration::from_micros(p_us)).await;
-                }
+                pacer.pace(a.current_pacing_us()).await;
             }
             if fwd.quota_reached() || !fwd.enabled.load(Relaxed) {
                 let _ = lw.send(&[]).await;

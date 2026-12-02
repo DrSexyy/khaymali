@@ -1,8 +1,8 @@
 [package]
 name = "khaymali"
-version = "0.22.7"
+version = "0.23.0"
 edition = "2021"
-description = "Khaymali Tunnel — high-performance, pure-Rust censorship-circumvention tunnel (Entry ↔ Bridge ↔ Exit) with Noise_IK, multi-carrier autopilot, session resume, adaptive FEC, cluster mesh and harsh-network intelligence."
+description = "Khaymali Tunnel — high-performance, pure-Rust censorship-circumvention tunnel (Entry ↔ Bridge ↔ Exit) with Noise_IK, multi-carrier adaptive optimization core, session resume, adaptive FEC, cluster mesh and harsh-network intelligence."
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/DevSorena/khaymali"
@@ -65,10 +65,22 @@ tokio-test = "0.4"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# Roadmap §27: fat LTO is not guaranteed best for every workload. Build and benchmark all three:
+#   cargo build --release                      (fat LTO, default)
+#   cargo build --profile release-thin         (thin LTO)
+#   cargo build --profile release-nolto        (no LTO, fastest build)
+[profile.release-thin]
+inherits = "release"
+lto = "thin"
+
+[profile.release-nolto]
+inherits = "release"
+lto = false
 
 [profile.release-with-debug]
 inherits = "release"

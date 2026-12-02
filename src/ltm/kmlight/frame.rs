@@ -76,6 +76,15 @@ impl Framer {
     }
 
     pub fn valid(&self, pkt: &[u8]) -> bool {
-        pkt.len() >= HEADER_LEN && pkt[TOKEN_OFF..TOKEN_OFF + TOKEN_LEN] == self.token
+        if pkt.len() < HEADER_LEN {
+            return false;
+        }
+        // Constant-time compare so a remote observer cannot time the 6-byte token.
+        let got = &pkt[TOKEN_OFF..TOKEN_OFF + TOKEN_LEN];
+        let mut diff = 0u8;
+        for i in 0..TOKEN_LEN {
+            diff |= got[i] ^ self.token[i];
+        }
+        diff == 0
     }
 }

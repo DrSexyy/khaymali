@@ -33,6 +33,21 @@ const TAG_LEN: usize = 16;
 /// MTU-safe UDP payload (28B hdr + 1180B data + 16B tag + 28B IP/UDP = 1252B < 1280B IPv6 min MTU).
 const MAX_UDP_PAYLOAD: usize = 1180;
 const WINDOW_SIZE: usize = 64;
+const WINDOW_MIN: usize = 16;
+const WINDOW_MAX: usize = 512;
+
+/// Pure parser for `KHAYMALI_UDP_WINDOW` (packets in flight): default 64, clamped to 16..=512.
+fn parse_window(v: Option<&str>) -> usize {
+    v.and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(WINDOW_SIZE).clamp(WINDOW_MIN, WINDOW_MAX)
+}
+
+/// Send window / reorder budget. Throughput is capped at roughly `window * 1180 B / RTT`, so the
+/// default 64 gives about 3 Mbit/s at 200 ms RTT. Raise it on BOTH ends (`KHAYMALI_UDP_WINDOW=256`)
+/// for long fat lines; there is no congestion control, so only raise it with measurements.
+fn window_size() -> usize {
+    static W: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *W.get_or_init(|| parse_window(std::env::var("KHAYMALI_UDP_WINDOW").ok().as_deref()))
+}
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const RETX_INTERVAL: Duration = Duration::from_millis(60);
 const DEFAULT_RTO: Duration = Duration::from_millis(240);
@@ -165,6 +180,8 @@ impl FecMode {
 }
 
 /// Map a smoothed loss estimate (0.0..=1.0) to an FEC group size for `auto` mode.
+///
+/// Smaller k => more frequent parity => higher overhead, faster single-loss recovery.
 pub fn auto_k_for_loss(loss: f64) -> usize {
     if loss < 0.01 {
         8
@@ -174,6 +191,33 @@ pub fn auto_k_for_loss(loss: f64) -> usize {
         3
     } else {
         2
+    }
+}
+
+/// Auto FEC with hysteresis so group size does not flap every eval tick.
+///
+/// - Loss getting *worse* (target k smaller): switch immediately for protection.
+/// - Loss getting *better* (target k larger): only relax after loss is clearly
+///   inside a safer band, so brief calm windows do not drop protection.
+pub fn auto_k_for_loss_stable(loss: f64, current_k: usize) -> usize {
+    let target = auto_k_for_loss(loss);
+    if target == current_k {
+        return current_k;
+    }
+    if target < current_k {
+        return target;
+    }
+    // Relax thresholds sit below the nominal band edges used by `auto_k_for_loss`.
+    let can_relax = match current_k {
+        2 => loss < 0.08,
+        3 => loss < 0.03,
+        4 => loss < 0.008,
+        _ => true,
+    };
+    if can_relax {
+        target
+    } else {
+        current_k
     }
 }
 
@@ -458,7 +502,7 @@ fn spawn_session_engine(
             if app_eof && peer_fin && inflight.is_empty() {
                 break;
             }
-            let can_read_app = !app_eof && inflight.len() < WINDOW_SIZE;
+            let can_read_app = !app_eof && inflight.len() < window_size();
 
             tokio::select! {
                 _ = tick.tick() => {
@@ -489,7 +533,7 @@ fn spawn_session_engine(
                         if let Some(loss) = loss_est.update() {
                             stats::UDP_LOSS_PER_MILLE.store((loss * 1000.0).round().clamp(0.0, 1000.0) as u64, Relaxed);
                             if fec_mode == FecMode::Auto {
-                                let nk = auto_k_for_loss(loss);
+                                let nk = auto_k_for_loss_stable(loss, fec_k);
                                 if nk != fec_k {
                                     fec_k = nk;
                                     fec_tx_group.clear();
@@ -609,7 +653,7 @@ fn spawn_session_engine(
                                     }
                                     expected_rx_seq = expected_rx_seq.wrapping_add(1);
                                 }
-                            } else if (rec_seq.wrapping_sub(expected_rx_seq) as i32) > 0 && reorder_buf.len() < WINDOW_SIZE * 2 {
+                            } else if (rec_seq.wrapping_sub(expected_rx_seq) as i32) > 0 && reorder_buf.len() < window_size() * 2 {
                                 reorder_buf.entry(rec_seq).or_insert(rec_data);
                             }
                             fec_rx.prune(expected_rx_seq);
@@ -630,7 +674,7 @@ fn spawn_session_engine(
                                 }
                                 expected_rx_seq = expected_rx_seq.wrapping_add(1);
                             }
-                        } else if (pkt.seq.wrapping_sub(expected_rx_seq) as i32) > 0 && reorder_buf.len() < WINDOW_SIZE * 2 {
+                        } else if (pkt.seq.wrapping_sub(expected_rx_seq) as i32) > 0 && reorder_buf.len() < window_size() * 2 {
                             reorder_buf.entry(pkt.seq).or_insert(pkt.payload);
                         }
 
@@ -646,7 +690,7 @@ fn spawn_session_engine(
                                     }
                                     expected_rx_seq = expected_rx_seq.wrapping_add(1);
                                 }
-                            } else if (rec_seq.wrapping_sub(expected_rx_seq) as i32) > 0 && reorder_buf.len() < WINDOW_SIZE * 2 {
+                            } else if (rec_seq.wrapping_sub(expected_rx_seq) as i32) > 0 && reorder_buf.len() < window_size() * 2 {
                                 reorder_buf.entry(rec_seq).or_insert(rec_data);
                             }
                         }
@@ -798,7 +842,7 @@ impl UdpCarrierListener {
                 let Some(pkt) = decode_packet(&key, &buf[..n]) else {
                     continue;
                 };
-                let existing = sessions.lock().unwrap().get(&pkt.session_id).map(|(_, s)| s.clone());
+                let existing = sessions.lock().unwrap_or_else(|e| e.into_inner()).get(&pkt.session_id).map(|(_, s)| s.clone());
                 if let Some(s_tx) = existing {
                     if pkt.flags & FLAG_SYN != 0 {
                         let syn_ack = Packet {
@@ -820,7 +864,7 @@ impl UdpCarrierListener {
                     continue;
                 }
                 {
-                    let guard = sessions.lock().unwrap();
+                    let guard = sessions.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.len() >= 1024 {
                         continue;
                     }
@@ -843,7 +887,7 @@ impl UdpCarrierListener {
                 }
                 let (s_tx, s_rx) = mpsc::channel::<(Packet, SocketAddr)>(128);
                 let sid = pkt.session_id;
-                sessions.lock().unwrap().insert(sid, (src.ip(), s_tx));
+                sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(sid, (src.ip(), s_tx));
                 let sessions_rm = sessions.clone();
                 let stream = spawn_session_engine(
                     sid,
@@ -852,7 +896,7 @@ impl UdpCarrierListener {
                     src,
                     s_rx,
                     Some(Box::new(move || {
-                        sessions_rm.lock().unwrap().remove(&sid);
+                        sessions_rm.lock().unwrap_or_else(|e| e.into_inner()).remove(&sid);
                     })),
                 );
                 if tx_acc.send((stream, src)).await.is_err() {
@@ -1005,6 +1049,16 @@ mod fec_v2_tests {
     }
 
     #[test]
+    fn window_env_is_clamped_with_safe_default() {
+        assert_eq!(parse_window(None), 64);
+        assert_eq!(parse_window(Some("256")), 256);
+        assert_eq!(parse_window(Some(" 128 ")), 128);
+        assert_eq!(parse_window(Some("1")), WINDOW_MIN);
+        assert_eq!(parse_window(Some("999999")), WINDOW_MAX);
+        assert_eq!(parse_window(Some("abc")), 64);
+    }
+
+    #[test]
     fn mode_parsing_and_auto_levels() {
         assert_eq!(FecMode::parse("OFF"), Some(FecMode::Off));
         assert_eq!(FecMode::parse("auto"), Some(FecMode::Auto));
@@ -1013,6 +1067,13 @@ mod fec_v2_tests {
         assert_eq!(FecMode::Moderate.initial_k(), FEC_GROUP_SIZE);
         let levels: Vec<usize> = [0.0, 0.02, 0.06, 0.3].iter().map(|&l| auto_k_for_loss(l)).collect();
         assert_eq!(levels, vec![8, 4, 3, 2]);
+        // Spike to high loss: protect immediately (k=2).
+        assert_eq!(auto_k_for_loss_stable(0.20, 8), 2);
+        // Brief improvement while still in the aggressive band: hold k=2.
+        assert_eq!(auto_k_for_loss_stable(0.09, 2), 2);
+        // Clear recovery: allow relax toward lighter FEC.
+        assert_eq!(auto_k_for_loss_stable(0.02, 2), 4);
+        assert_eq!(auto_k_for_loss_stable(0.0, 4), 8);
     }
 
     #[test]

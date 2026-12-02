@@ -63,11 +63,11 @@ impl NodeRegistry {
     }
 
     pub fn upsert(&self, rec: NodeRecord) {
-        self.nodes.lock().unwrap().insert(rec.node_id.clone(), rec);
+        self.nodes.lock().unwrap_or_else(|e| e.into_inner()).insert(rec.node_id.clone(), rec);
     }
 
     pub fn heartbeat(&self, node_id: &str, active_streams: u32, healthy: bool, now_secs: u64) -> bool {
-        let mut map = self.nodes.lock().unwrap();
+        let mut map = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(n) = map.get_mut(node_id) {
             n.active_streams = active_streams;
             n.healthy = healthy;
@@ -81,7 +81,7 @@ impl NodeRegistry {
     pub fn healthy_nodes_for_role(&self, role: NodeRole, max_stale_secs: u64, now_secs: u64) -> Vec<NodeRecord> {
         self.nodes
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .filter(|n| {
                 n.role == role
@@ -93,7 +93,7 @@ impl NodeRegistry {
     }
 
     pub fn snapshot(&self) -> Vec<NodeRecord> {
-        let mut v: Vec<_> = self.nodes.lock().unwrap().values().cloned().collect();
+        let mut v: Vec<_> = self.nodes.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
         v.sort_by(|a, b| a.node_id.cmp(&b.node_id));
         v
     }
@@ -131,13 +131,13 @@ impl ServiceRegistry {
         }
         self.services
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(svc.service_id.clone(), svc);
         Ok(())
     }
 
     pub fn authenticate(&self, service_id: &str, token_hex: &str) -> Option<ServiceIdentity> {
-        let map = self.services.lock().unwrap();
+        let map = self.services.lock().unwrap_or_else(|e| e.into_inner());
         let svc = map.get(service_id)?;
         if ct_eq(svc.service_token_hex.as_bytes(), token_hex.as_bytes()) {
             Some(svc.clone())
@@ -147,7 +147,7 @@ impl ServiceRegistry {
     }
 
     pub fn count(&self) -> usize {
-        self.services.lock().unwrap().len()
+        self.services.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 

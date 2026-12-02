@@ -35,6 +35,10 @@ pub struct Link {
 
 impl Link {
     pub fn run(cfg: KmLightConfig) -> Result<()> {
+        cfg.validate()?;
+        if cfg.weak_secret() {
+            eprintln!("khaymali-light: WARNING shared key is shorter than 8 characters and can be recovered from a captured packet; run the setup again to generate a new one");
+        }
         let fr = Framer::new(&cfg.secret);
         let tun = TunDevice::open(&cfg.tun_name)?;
         super::tun::bring_up(&cfg, &tun.name)?;
@@ -93,6 +97,10 @@ impl Link {
                 if let Err(e) = tun_to_net(l1) {
                     eprintln!("tun→net: {e}");
                 }
+                // The TUN reader ending (interface deleted, read error) leaves a half-dead tunnel
+                // that still looks "running"; exit so systemd's Restart=always rebuilds it.
+                eprintln!("khaymali-light: TUN reader stopped, exiting for restart");
+                std::process::exit(1);
             })?;
 
         let l2 = Arc::clone(&link);
@@ -105,12 +113,32 @@ impl Link {
         net_to_tun(link)
     }
 
-    fn set_peer_v4(&self, addr: SocketAddr) {
-        if let SocketAddr::V4(v4) = addr {
-            let ip = u32::from(*v4.ip());
-            let packed = ((ip as u64) << 32) | (v4.port() as u64);
-            self.peer_v4.store(packed, Ordering::Release);
-            self.peer_set.store(true, Ordering::Release);
+    /// Pin the server-side return peer on the *first* authenticated packet.
+    /// Subsequent packets from a different IP:port are rejected so a captured
+    /// static token cannot redirect the tunnel (on-path peer hijack).
+    /// Returns true when `addr` is the accepted peer (or was just pinned).
+    fn accept_or_pin_peer_v4(&self, addr: SocketAddr) -> bool {
+        let SocketAddr::V4(v4) = addr else {
+            return false;
+        };
+        let ip = u32::from(*v4.ip());
+        let packed = ((ip as u64) << 32) | (v4.port() as u64);
+        if self.peer_set.load(Ordering::Acquire) {
+            return self.peer_v4.load(Ordering::Acquire) == packed;
+        }
+        // First-writer wins. A lost race still ends with one pinned peer.
+        match self
+            .peer_v4
+            .compare_exchange(0, packed, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                self.peer_set.store(true, Ordering::Release);
+                true
+            }
+            Err(existing) => {
+                self.peer_set.store(true, Ordering::Release);
+                existing == packed
+            }
         }
     }
 
@@ -172,11 +200,21 @@ fn park_brief() {
     thread::sleep(Duration::from_micros(50));
 }
 
+/// Blocks until `fd` is readable or `timeout_ms` passes. Replaces the old 50 us sleep loop on
+/// EAGAIN, which woke each thread ~20,000 times per second even on an idle tunnel (constant CPU
+/// burn plus timer-slack latency); poll(2) uses no CPU while idle and wakes as soon as data lands.
+fn wait_readable(fd: i32, timeout_ms: i32) {
+    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    // EINTR or a spurious wake is fine: the caller simply retries its read.
+    unsafe { libc::poll(&mut p, 1, timeout_ms) };
+}
+
 fn tun_to_net(link: Arc<Link>) -> Result<()> {
     let fd = link.tun.as_raw_fd();
     let mut buf = vec![0u8; HEADER_LEN + MAX_PKT];
     // Cap read to configured MTU so we never oversize outer datagrams needlessly.
-    let max_inner = (link.cfg.mtu as usize).min(MAX_PKT);
+    // Same clamp as `tun::bring_up`; a configured mtu below 1280 used to truncate every packet read.
+    let max_inner = (link.cfg.mtu.clamp(1280, 1400) as usize).min(MAX_PKT);
     loop {
         let n = unsafe { libc::read(fd, buf[HEADER_LEN..].as_mut_ptr() as *mut _, max_inner) };
         if n < 0 {
@@ -185,7 +223,7 @@ fn tun_to_net(link: Arc<Link>) -> Result<()> {
                 continue;
             }
             if err.kind() == std::io::ErrorKind::WouldBlock {
-                park_brief();
+                wait_readable(fd, 500);
                 continue;
             }
             break;
@@ -205,7 +243,7 @@ fn tun_to_net(link: Arc<Link>) -> Result<()> {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => park_brief(),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => {
-                    eprintln!("udp send: {e}");
+                    crate::stats::log_err_rl(&format!("udp send: {e}"));
                     park_brief();
                 }
             }
@@ -215,7 +253,7 @@ fn tun_to_net(link: Arc<Link>) -> Result<()> {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => park_brief(),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => {
-                    eprintln!("udp send_to: {e}");
+                    crate::stats::log_err_rl(&format!("udp send_to: {e}"));
                     park_brief();
                 }
             }
@@ -227,6 +265,7 @@ fn tun_to_net(link: Arc<Link>) -> Result<()> {
 fn net_to_tun(link: Arc<Link>) -> Result<()> {
     let mut buf = vec![0u8; HEADER_LEN + MAX_PKT];
     let fd = link.tun.as_raw_fd();
+    let sock_fd = link.sock.as_raw_fd();
     loop {
         let res = link.sock.recv_from(&mut buf);
         let (n, src) = match res {
@@ -235,7 +274,7 @@ fn net_to_tun(link: Arc<Link>) -> Result<()> {
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
-                park_brief();
+                wait_readable(sock_fd, 500);
                 continue;
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -245,8 +284,10 @@ fn net_to_tun(link: Arc<Link>) -> Result<()> {
             continue;
         }
         if link.cfg.role == "server" {
-            // Learn / refresh peer without locking the hot path.
-            link.set_peer_v4(src);
+            // Pin peer on first valid packet; reject hijack attempts thereafter.
+            if !link.accept_or_pin_peer_v4(src) {
+                continue;
+            }
         }
         if n == HEADER_LEN {
             continue; // keepalive
@@ -256,7 +297,7 @@ fn net_to_tun(link: Arc<Link>) -> Result<()> {
         if w < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() != std::io::ErrorKind::Interrupted {
-                eprintln!("tun write: {err}");
+                crate::stats::log_err_rl(&format!("tun write: {err}"));
             }
         }
     }

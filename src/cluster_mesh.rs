@@ -103,7 +103,7 @@ impl MeshVerifier {
         if !ct_eq(expected.as_bytes(), provided_sig_hex.trim().as_bytes()) {
             bail!("mesh heartbeat HMAC mismatch");
         }
-        let mut g = self.seen_nonces.lock().unwrap();
+        let mut g = self.seen_nonces.lock().unwrap_or_else(|e| e.into_inner());
         g.retain(|_, &mut seen_at| now_unix_ts.saturating_sub(seen_at) <= MESH_MAX_SKEW_SECS * 2);
         if g.contains_key(nonce) {
             bail!("mesh heartbeat nonce replayed");
@@ -192,6 +192,11 @@ pub fn compute_dns_records(
     DnsTargetRecords { writer_node_id: writer, a_records, aaaa_records }
 }
 
+/// Commands (printed by `mesh hub-fwd`) that forward `port` to the peer hub.
+/// Fixed: the DNAT rules were appended to the custom chain KHAYMALI-HUBFWD but nothing ever jumped
+/// to that chain, so pasting the printed commands forwarded nothing. Now the chain is hooked from
+/// PREROUTING, ip_forward is enabled, and re-running does not pile up duplicate rules (flush our
+/// own chain; delete-then-add for the hook and MASQUERADE rules). The peer must be a valid IPv4.
 pub fn render_hub_forward_rules(port: u16, proto: &str, peer_hub_ip: &str) -> Result<Vec<Vec<String>>> {
     let protos: Vec<&str> = match proto {
         "tcp" => vec!["tcp"],
@@ -199,20 +204,33 @@ pub fn render_hub_forward_rules(port: u16, proto: &str, peer_hub_ip: &str) -> Re
         "both" => vec!["tcp", "udp"],
         other => bail!("invalid proto '{other}' (expected tcp|udp|both)"),
     };
-    let mut cmds = vec![
-        vec!["iptables".into(), "-t".into(), "nat".into(), "-N".into(), "KHAYMALI-HUBFWD".into()],
+    if port == 0 {
+        bail!("port must be 1-65535");
+    }
+    let peer: std::net::Ipv4Addr = peer_hub_ip
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("peer hub '{peer_hub_ip}' is not a valid IPv4 address"))?;
+    let ipt = |args: &[&str]| -> Vec<String> {
+        let mut v: Vec<String> = vec!["iptables".into(), "-t".into(), "nat".into()];
+        v.extend(args.iter().map(|s| s.to_string()));
+        v
+    };
+    let port_s = port.to_string();
+    let peer_s = peer.to_string();
+    let dest = format!("{peer}:{port}");
+    let chain = "KHAYMALI-HUBFWD";
+    let mut cmds: Vec<Vec<String>> = vec![
+        vec!["sysctl".into(), "-w".into(), "net.ipv4.ip_forward=1".into()],
+        ipt(&["-N", chain]), // fails harmlessly when the chain already exists
+        ipt(&["-F", chain]), // re-running must not duplicate our DNAT rules
     ];
     for p in protos {
-        cmds.push(vec![
-            "iptables".into(), "-t".into(), "nat".into(), "-A".into(), "KHAYMALI-HUBFWD".into(),
-            "-p".into(), p.into(), "--dport".into(), port.to_string(),
-            "-j".into(), "DNAT".into(), "--to-destination".into(), format!("{peer_hub_ip}:{port}"),
-        ]);
-        cmds.push(vec![
-            "iptables".into(), "-t".into(), "nat".into(), "-A".into(), "POSTROUTING".into(),
-            "-p".into(), p.into(), "-d".into(), peer_hub_ip.into(), "--dport".into(), port.to_string(),
-            "-j".into(), "MASQUERADE".into(),
-        ]);
+        cmds.push(ipt(&["-A", chain, "-p", p, "--dport", port_s.as_str(), "-j", "DNAT", "--to-destination", dest.as_str()]));
+        cmds.push(ipt(&["-D", "PREROUTING", "-p", p, "--dport", port_s.as_str(), "-j", chain])); // no-op if absent
+        cmds.push(ipt(&["-A", "PREROUTING", "-p", p, "--dport", port_s.as_str(), "-j", chain]));
+        cmds.push(ipt(&["-D", "POSTROUTING", "-p", p, "-d", peer_s.as_str(), "--dport", port_s.as_str(), "-j", "MASQUERADE"]));
+        cmds.push(ipt(&["-A", "POSTROUTING", "-p", p, "-d", peer_s.as_str(), "--dport", port_s.as_str(), "-j", "MASQUERADE"]));
     }
     Ok(cmds)
 }
@@ -303,7 +321,7 @@ impl KhaymaliMeshVerifier {
         if !ct_eq(want.as_bytes(), sig.trim().as_bytes()) {
             bail!("bad signature");
         }
-        let mut g = self.seen_nonces.lock().unwrap();
+        let mut g = self.seen_nonces.lock().unwrap_or_else(|e| e.into_inner());
         g.retain(|_, &mut seen_at| now_ts.saturating_sub(seen_at) <= MESH_HTTP_MAX_SKEW_SECS * 2);
         if g.contains_key(nonce) {
             bail!("replayed request");
@@ -601,7 +619,7 @@ impl LinkRateTracker {
 
     pub fn record(&self, key: &str, rx_bytes: u64, tx_bytes: u64, now: Instant) -> f64 {
         let total = rx_bytes.saturating_add(tx_bytes);
-        let mut m = self.entries.lock().unwrap();
+        let mut m = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((prev_bytes, prev_at, prev_bps)) = m.get_mut(key) {
             let dt = now.saturating_duration_since(*prev_at).as_secs_f64();
             if dt < 2.0 {
@@ -755,7 +773,7 @@ impl MeshNode {
     }
 
     pub fn join_code(&self) -> Result<String> {
-        let mut cfg = self.cfg.lock().unwrap();
+        let mut cfg = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
         if cfg.secret.is_empty() {
             cfg.secret = hex(&rand_bytes::<32>());
             self.persist_locked(&cfg);
@@ -775,7 +793,7 @@ impl MeshNode {
     }
 
     pub fn self_beat(&self) -> MeshBeat {
-        let cfg = self.cfg.lock().unwrap();
+        let cfg = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
         let mut pools = BTreeMap::new();
         for &p in &cfg.healthy_pools {
             pools.insert(
@@ -812,7 +830,7 @@ impl MeshNode {
     pub async fn add_hub(self: &Arc<Self>, code: &str) -> Result<HubPeer> {
         let mc = MeshCode::parse(code)?;
         let (node_id, name, cur_secret, cur_hubs) = {
-            let cfg = self.cfg.lock().unwrap();
+            let cfg = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
             if mc.id == cfg.node_id {
                 bail!("cannot link a hub with its own join code");
             }
@@ -862,7 +880,7 @@ impl MeshNode {
         };
         self.record_beat(&ans, lat, None);
         {
-            let mut cfg = self.cfg.lock().unwrap();
+            let mut cfg = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
             cfg.secret = secret.clone();
             cfg.upsert_hub(peer.clone());
             for o in &ans.hubs {
@@ -885,7 +903,7 @@ impl MeshNode {
 
     pub async fn remove_hub(&self, id: &str) -> bool {
         let (gone, secret) = {
-            let mut cfg = self.cfg.lock().unwrap();
+            let mut cfg = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
             let mut removed = None;
             cfg.hubs.retain(|h| {
                 if h.id == id {
@@ -903,7 +921,7 @@ impl MeshNode {
         let Some(peer) = gone else {
             return false;
         };
-        self.runtime.lock().unwrap().remove(id);
+        self.runtime.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
         let mut bye = self.self_beat();
         bye.bye = true;
         let _ = self.post_beat(&peer.url, "/beat", &secret, &bye).await;
@@ -926,7 +944,7 @@ impl MeshNode {
     }
 
     pub fn record_beat(&self, beat: &MeshBeat, lat_ms: f64, err: Option<&str>) {
-        let mut rt = self.runtime.lock().unwrap();
+        let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         let entry = rt.entry(beat.id.clone()).or_insert_with(|| HubRuntime {
             up: false,
             misses: 0,
@@ -956,7 +974,7 @@ impl MeshNode {
     /// Sends one heartbeat round to all configured peer hubs.
     pub async fn beat_once(&self) {
         let (hubs, secret) = {
-            let cfg = self.cfg.lock().unwrap();
+            let cfg = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
             (cfg.hubs.clone(), cfg.secret.clone())
         };
         if secret.is_empty() || hubs.is_empty() {
@@ -982,7 +1000,7 @@ impl MeshNode {
     pub fn snapshot_hub_beats(&self) -> Vec<HubBeat> {
         let mut out = Vec::new();
         {
-            let cfg = self.cfg.lock().unwrap();
+            let cfg = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
             out.push(HubBeat {
                 node_id: cfg.node_id.clone(),
                 public_ipv4: cfg.public_ip.clone(),
@@ -996,7 +1014,7 @@ impl MeshNode {
                 ts_unix: now_unix(),
             });
         }
-        let rt = self.runtime.lock().unwrap();
+        let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         for h in rt.values() {
             if !h.up {
                 continue;
@@ -1027,12 +1045,10 @@ impl MeshNode {
     /// Serves `/_hc/hello`, `/_hc/beat`, and `/_hc/adopt` on an already-bound `TcpListener`.
     pub async fn serve_listener(self: Arc<Self>, listener: TcpListener) -> Result<()> {
         loop {
-            // Transient accept error must not silently kill the health listener.
             let (stream, peer_addr) = match listener.accept().await {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("[cluster-mesh] accept: {e}");
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    crate::util::accept_error_pause(&e).await;
                     continue;
                 }
             };
@@ -1051,7 +1067,7 @@ impl MeshNode {
             write_http_response(&mut stream, 404, &[], b"not found").await?;
             return Ok(());
         }
-        let secret = self.cfg.lock().unwrap().secret.clone();
+        let secret = self.cfg.lock().unwrap_or_else(|e| e.into_inner()).secret.clone();
         if secret.is_empty()
             || self
                 .verifier
@@ -1073,7 +1089,7 @@ impl MeshNode {
                 let req_id = req.str_of("id");
                 let sealed = req.str_of("secret");
                 let (ok, err_msg) = {
-                    let mut cfg = self.cfg.lock().unwrap();
+                    let mut cfg = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
                     if req_id.is_empty() || req_id == cfg.node_id {
                         (false, "invalid requester id".to_string())
                     } else if !cfg.hubs.is_empty() {
@@ -1111,7 +1127,7 @@ impl MeshNode {
                 };
                 let mut to_meet = Vec::new();
                 let reject_status: Option<(u16, &'static [u8])> = {
-                    let mut cfg = self.cfg.lock().unwrap();
+                    let mut cfg = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
                     if in_beat.id == cfg.node_id {
                         Some((400, b"self beat"))
                     } else {
@@ -1119,7 +1135,7 @@ impl MeshNode {
                         if in_beat.bye {
                             cfg.hubs.retain(|h| h.id != in_beat.id);
                             self.persist_locked(&cfg);
-                            self.runtime.lock().unwrap().remove(&in_beat.id);
+                            self.runtime.lock().unwrap_or_else(|e| e.into_inner()).remove(&in_beat.id);
                             None
                         } else if !hello && !known {
                             Some((404, b"not found"))
@@ -1167,7 +1183,7 @@ impl MeshNode {
                 }
                 let mut out_beat = self.self_beat();
                 if hello {
-                    out_beat.hubs = self.cfg.lock().unwrap().hubs.clone();
+                    out_beat.hubs = self.cfg.lock().unwrap_or_else(|e| e.into_inner()).hubs.clone();
                 }
                 let out_str = out_beat.to_json().to_string_compact();
                 let hdrs = make_signed_headers(&secret, out_str.as_bytes());
@@ -1182,7 +1198,7 @@ impl MeshNode {
 
     async fn meet_hubs(&self, hubs: Vec<HubPeer>) {
         let (node_id, secret) = {
-            let cfg = self.cfg.lock().unwrap();
+            let cfg = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
             (cfg.node_id.clone(), cfg.secret.clone())
         };
         let self_b = self.self_beat();
@@ -1193,7 +1209,7 @@ impl MeshNode {
             if let Ok((ans, lat)) = self.post_beat(&o.url, "/hello", &secret, &self_b).await {
                 if ans.id == o.id {
                     self.record_beat(&ans, lat, None);
-                    let mut cfg = self.cfg.lock().unwrap();
+                    let mut cfg = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
                     cfg.upsert_hub(HubPeer {
                         id: ans.id,
                         name: ans.name,
@@ -1677,7 +1693,7 @@ mod tests {
         let peer3 = n2.add_hub(&c3).await.unwrap();
         assert_eq!(peer3.id, "hub-3");
         tokio::time::sleep(Duration::from_millis(80)).await;
-        assert_eq!(n1.cfg.lock().unwrap().secret, n3.cfg.lock().unwrap().secret);
+        assert_eq!(n1.cfg.lock().unwrap_or_else(|e| e.into_inner()).secret, n3.cfg.lock().unwrap_or_else(|e| e.into_inner()).secret);
 
         // 3. Unsigned / wrong-secret request gets stealth 404
         let (st, _, _) = mesh_http_post(&format!("http://127.0.0.1:{p1}"), "/beat", "wrong-secret", b"{}")
@@ -1695,6 +1711,35 @@ mod tests {
         // 5. Graceful bye removes hub
         assert!(n2.remove_hub("hub-3").await);
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!n3.cfg.lock().unwrap().hubs.iter().any(|h| h.id == "hub-2"));
+        assert!(!n3.cfg.lock().unwrap_or_else(|e| e.into_inner()).hubs.iter().any(|h| h.id == "hub-2"));
+    }
+}
+
+#[cfg(test)]
+mod hubfwd_tests {
+    use super::render_hub_forward_rules;
+
+    #[test]
+    fn chain_is_hooked_and_rules_are_rerunnable() {
+        let cmds = render_hub_forward_rules(443, "both", "198.51.100.9").unwrap();
+        let flat: Vec<String> = cmds.iter().map(|c| c.join(" ")).collect();
+        assert!(flat.iter().any(|c| c == "sysctl -w net.ipv4.ip_forward=1"));
+        assert!(flat.iter().any(|c| c == "iptables -t nat -F KHAYMALI-HUBFWD"));
+        for p in ["tcp", "udp"] {
+            let dnat = format!("iptables -t nat -A KHAYMALI-HUBFWD -p {p} --dport 443 -j DNAT --to-destination 198.51.100.9:443");
+            let hook = format!("iptables -t nat -A PREROUTING -p {p} --dport 443 -j KHAYMALI-HUBFWD");
+            let unhook = hook.replace(" -A ", " -D ");
+            assert!(flat.contains(&dnat) && flat.contains(&hook), "{p}");
+            let (i_del, i_add) = (flat.iter().position(|c| *c == unhook).unwrap(), flat.iter().position(|c| *c == hook).unwrap());
+            assert!(i_del < i_add, "delete before add so re-runs keep exactly one hook");
+        }
+    }
+
+    #[test]
+    fn bad_input_is_rejected_before_any_rule() {
+        assert!(render_hub_forward_rules(443, "tcp", "not-an-ip").is_err());
+        assert!(render_hub_forward_rules(443, "tcp", "198.51.100.9; reboot").is_err());
+        assert!(render_hub_forward_rules(0, "tcp", "198.51.100.9").is_err());
+        assert!(render_hub_forward_rules(443, "icmp", "198.51.100.9").is_err());
     }
 }

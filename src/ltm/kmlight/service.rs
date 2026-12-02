@@ -4,9 +4,12 @@ use crate::sysrun;
 use anyhow::{bail, Result};
 use std::fs;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn save_config(cfg: &KmLightConfig) -> Result<()> {
+    cfg.validate()?;
+    if cfg.weak_secret() {
+        bail!("shared key is too short (min 8 characters); leave it blank to auto-generate a strong one");
+    }
     fs::create_dir_all(KMLIGHT_DIR)?;
     cfg.save(Path::new(KMLIGHT_CONFIG))?;
     Ok(())
@@ -71,10 +74,22 @@ pub fn service_stop() {
     let _ = sysrun::run(&["systemctl".into(), "disable".into(), KMLIGHT_SERVICE.into()]);
 }
 
+/// 128 bits from the OS RNG (32 hex chars). It used to be derived from the nanosecond clock alone,
+/// which is guessable from the install time, and the 6-byte token in every packet is a hash of
+/// this secret, so a guessable secret could be confirmed offline from a single captured packet.
 pub fn gen_secret() -> String {
-    let t = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{:x}{:x}", t, t.wrapping_mul(0x9e37))
+    crate::util::hex(&crate::util::rand_bytes::<16>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gen_secret;
+
+    #[test]
+    fn secret_is_random_hex_of_fixed_length() {
+        let (a, b) = (gen_secret(), gen_secret());
+        assert_eq!(a.len(), 32);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
 }

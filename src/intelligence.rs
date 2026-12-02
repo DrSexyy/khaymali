@@ -61,7 +61,9 @@ impl NetworkSample {
             && self.connect_success_pct <= 100.0
     }
 
-    /// Deterministic severity heuristic (0 = healthy, 100 = severe). Not a calibrated probability.
+    /// Deterministic severity heuristic (0 = healthy, 100 = severe).
+    /// Tuned for harsh censorship networks: loss, retransmits and connect failures
+    /// weigh more heavily than pure RTT, because those dominate under DPI / throttling.
     pub fn severity(&self) -> u8 {
         if !self.is_valid() {
             return 100;
@@ -71,11 +73,15 @@ impl NetworkSample {
         } else {
             1.0
         };
-        let rtt_score = ((rtt_ratio - 1.0).max(0.0) * 18.0).min(35.0);
-        let loss_score = (self.loss_pct * 4.0).min(40.0);
-        let jitter_score = (self.jitter_ms / 4.0).min(15.0);
-        let retransmit_score = (self.retransmit_pct * 2.0).min(20.0);
-        let success_score = ((100.0 - self.connect_success_pct) * 0.35).min(35.0);
+        // RTT still matters but is secondary under Iranian-style paths
+        let rtt_score = ((rtt_ratio - 1.0).max(0.0) * 14.0).min(28.0);
+        // Loss is the dominant signal on filtered links
+        let loss_score = (self.loss_pct * 5.2).min(42.0);
+        let jitter_score = (self.jitter_ms / 3.5).min(14.0);
+        // Retransmits often appear before full loss under DPI resets
+        let retransmit_score = (self.retransmit_pct * 2.8).min(22.0);
+        // Connect success collapses under active probing / blackholing
+        let success_score = ((100.0 - self.connect_success_pct) * 0.48).min(38.0);
         (rtt_score + loss_score + jitter_score + retransmit_score + success_score)
             .round()
             .clamp(0.0, 100.0) as u8
@@ -263,7 +269,12 @@ pub struct PathProfile {
     pub ewma_goodput_kbps: f64,
     pub ewma_loss_pct: f64,
     pub ewma_jitter_ms: f64,
+    /// When this path last produced a valid sample (used to avoid trusting stale data).
+    pub last_seen: Option<Instant>,
 }
+
+/// A path with no valid sample for this long is not treated as the definitive best path.
+pub const PATH_STALE_AFTER: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PathRanking {
@@ -273,14 +284,19 @@ pub struct PathRanking {
 }
 
 fn path_quality_score(p: &PathProfile) -> f64 {
+    // Stronger throughput term so goodput differences matter more under load
     let throughput = if p.ewma_goodput_kbps <= 0.0 {
         0.0
     } else {
-        (p.ewma_goodput_kbps / (p.ewma_goodput_kbps + 2_000.0)) * 12.0
+        (p.ewma_goodput_kbps / (p.ewma_goodput_kbps + 1_600.0)) * 18.0
     };
-    let evidence = (p.observations as f64 / 5.0).min(1.0);
-    let raw = (100.0 - p.ewma_severity + throughput).clamp(0.0, 100.0);
-    (raw * (0.70 + 0.30 * evidence)).clamp(0.0, 100.0)
+    // Loss and jitter penalties are applied on top of severity for sharper ranking
+    let loss_pen = (p.ewma_loss_pct * 0.55).min(18.0);
+    let jitter_pen = (p.ewma_jitter_ms / 6.0).min(10.0);
+    let evidence = (p.observations as f64 / 4.0).min(1.0);
+    let raw = (100.0 - p.ewma_severity + throughput - loss_pen - jitter_pen).clamp(0.0, 100.0);
+    // Reach full confidence faster so the selector reacts quicker on harsh links
+    (raw * (0.65 + 0.35 * evidence)).clamp(0.0, 100.0)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -297,14 +313,37 @@ impl PathIntelligence {
             return None;
         }
         let p = self.paths.entry(path_id.to_string()).or_default();
-        let alpha = if p.observations == 0 { 1.0 } else { 0.2 };
+        // Fast early learning, then settle; spike loss/RTT gets higher alpha so bad paths demote quickly.
+        let mut alpha: f64 = if p.observations == 0 {
+            1.0
+        } else if p.observations < 8 {
+            0.35
+        } else {
+            0.18
+        };
+        if sample.loss_pct >= 8.0 || sample.rtt_ms > p.ewma_rtt_ms * 1.6 + 40.0 {
+            alpha = alpha.max(0.45);
+        }
         let sev = sample.severity() as f64;
         p.ewma_severity += alpha * (sev - p.ewma_severity);
         p.ewma_rtt_ms += alpha * (sample.rtt_ms - p.ewma_rtt_ms);
-        p.ewma_goodput_kbps += alpha * (sample.goodput_kbps - p.ewma_goodput_kbps);
+        // Goodput collapses are acted on quickly; recovery uses the normal (slower) alpha so a
+        // single lucky sample cannot promote a path that was just throttled.
+        // Only a genuinely measured (>0) but collapsed goodput is a fast-attack signal; a zero
+        // sample means "idle / not measured" and must not demote a healthy path.
+        let alpha_gp = if p.observations > 0
+            && sample.goodput_kbps > 0.0
+            && sample.goodput_kbps < p.ewma_goodput_kbps * 0.5
+        {
+            alpha.max(0.45)
+        } else {
+            alpha
+        };
+        p.ewma_goodput_kbps += alpha_gp * (sample.goodput_kbps - p.ewma_goodput_kbps);
         p.ewma_loss_pct += alpha * (sample.loss_pct - p.ewma_loss_pct);
         p.ewma_jitter_ms += alpha * (sample.jitter_ms - p.ewma_jitter_ms);
         p.observations = p.observations.saturating_add(1);
+        p.last_seen = Some(Instant::now());
         Some(PathRanking {
             path_id: path_id.to_string(),
             score: path_quality_score(p),
@@ -334,6 +373,34 @@ impl PathIntelligence {
     pub fn remove_path(&mut self, path_id: &str) -> bool { self.paths.remove(path_id).is_some() }
     pub fn len(&self) -> usize { self.paths.len() }
     pub fn is_empty(&self) -> bool { self.paths.is_empty() }
+
+    /// True when the path produced a valid sample within `PATH_STALE_AFTER`.
+    pub fn is_fresh(&self, path_id: &str) -> bool {
+        self.paths
+            .get(path_id)
+            .and_then(|p| p.last_seen)
+            .is_some_and(|t| t.elapsed() <= PATH_STALE_AFTER)
+    }
+
+    /// Stress signals `(loss_pct, rtt_ms, severity)` of one tracked path.
+    pub fn stress_of(&self, path_id: &str) -> Option<(f64, f64, f64)> {
+        self.paths
+            .get(path_id)
+            .map(|p| (p.ewma_loss_pct, p.ewma_rtt_ms, p.ewma_severity))
+    }
+
+    /// Aggregate stress signals across all tracked paths (for feeding the optimization core).
+    pub fn aggregate_stress(&self) -> (f64, f64, f64) {
+        let mut max_loss = 0.0f64;
+        let mut max_rtt = 0.0f64;
+        let mut max_severity = 0.0f64;
+        for p in self.paths.values() {
+            max_loss = max_loss.max(p.ewma_loss_pct);
+            max_rtt = max_rtt.max(p.ewma_rtt_ms);
+            max_severity = max_severity.max(p.ewma_severity);
+        }
+        (max_loss, max_rtt, max_severity)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -714,9 +781,56 @@ impl NetworkIntelligence {
             .observe(prediction.projected_severity.max(prediction.severity_now), now);
         let path = self.paths.observe(path_id, sample)?;
         let explanation = explain(sample, mode);
-        let degraded_now = matches!(mode, NetworkMode::Degraded | NetworkMode::Critical) || prediction.severity_now >= 65;
+        // Lower threshold so degradation is detected earlier on harsh Iranian links
+        let degraded_now = matches!(mode, NetworkMode::Degraded | NetworkMode::Critical) || prediction.severity_now >= 55;
         self.collector.observe(prediction.projected_severity as f64, degraded_now, now);
         Some(IntelligenceReport { prediction, degradation_probability, mode, path, explanation })
+    }
+
+    /// Build a compact network context suitable for feeding the TransportRegistry
+    /// optimization core. Aggregates the strongest signals across all known paths.
+    /// Returns (loss_per_mille, max_rtt_ms, censor_pressure 0.0–1.0).
+    pub fn network_context(&self) -> (u16, f64, f64) {
+        let rankings = self.paths.rank();
+        if rankings.is_empty() {
+            return (0, 0.0, 0.0);
+        }
+        let (worst_loss, worst_rtt, worst_severity) = self.paths.aggregate_stress();
+        // A stale path must not be taken as the definitive best path while fresh ones exist.
+        let best = rankings
+            .iter()
+            .find(|r| self.paths.is_fresh(&r.path_id))
+            .unwrap_or(&rankings[0]);
+        let worst = rankings.last().unwrap();
+        // The carrier core will actually use the best path, so weight it more than the worst-case:
+        // one dead standby path must not force heavy FEC/pacing onto a healthy primary path.
+        let (best_loss, best_rtt, best_severity) = self
+            .paths
+            .stress_of(&best.path_id)
+            .unwrap_or((worst_loss, worst_rtt, worst_severity));
+        let max_loss = 0.7 * best_loss + 0.3 * worst_loss;
+        let max_rtt = 0.7 * best_rtt + 0.3 * worst_rtt;
+        let max_severity = 0.7 * best_severity + 0.3 * worst_severity;
+
+        let mut censor_pressure = 0.0f64;
+        if max_severity > 55.0 {
+            censor_pressure = ((max_severity - 40.0) / 60.0).clamp(0.0, 1.0);
+        }
+        // Best path still mediocre → raise pressure
+        if best.score < 55.0 {
+            censor_pressure = censor_pressure.max(0.55);
+        }
+        if worst.score < 35.0 {
+            // A blocked path is a censorship signal, but if a good path exists the pressure is lower.
+            let floor = if best.score >= 75.0 { 0.60 } else { 0.80 };
+            censor_pressure = censor_pressure.max(floor);
+        }
+        // High loss alone is a strong DPI / throttling signal
+        if max_loss > 8.0 {
+            censor_pressure = censor_pressure.max(0.45);
+        }
+        let loss_pm = (max_loss * 10.0).round().clamp(0.0, 1000.0) as u16;
+        (loss_pm, max_rtt, censor_pressure.clamp(0.0, 1.0))
     }
 
     pub fn fit_calibrator(&mut self, examples: &[CalibrationExample]) -> bool {
@@ -1010,6 +1124,41 @@ mod tests {
         assert_eq!(p.rank()[0].path_id, "good");
         for i in 0..MAX_PATHS { let _ = p.observe(&format!("p{i}"), healthy()); }
         assert!(p.len() <= MAX_PATHS);
+    }
+
+    #[test]
+    fn idle_zero_goodput_sample_does_not_trigger_fast_attack() {
+        let mut idle_path = PathIntelligence::default();
+        let mut slow_path = PathIntelligence::default();
+        for _ in 0..10 {
+            idle_path.observe("p", healthy()).unwrap();
+            slow_path.observe("p", healthy()).unwrap();
+        }
+        let mut idle = healthy();
+        idle.goodput_kbps = 0.0;
+        let mut slow = healthy();
+        slow.goodput_kbps = 100.0;
+        idle_path.observe("p", idle).unwrap();
+        slow_path.observe("p", slow).unwrap();
+        let g_idle = idle_path.paths["p"].ewma_goodput_kbps;
+        let g_slow = slow_path.paths["p"].ewma_goodput_kbps;
+        // idle uses the normal alpha; a measured collapse is punished faster
+        assert!(g_idle > 4_000.0, "idle sample demoted the path: {g_idle}");
+        assert!(g_slow < 3_000.0, "measured collapse not reacted to: {g_slow}");
+    }
+
+    #[test]
+    fn stale_paths_are_reported_as_not_fresh() {
+        let mut p = PathIntelligence::default();
+        p.observe("old", healthy()).unwrap();
+        p.observe("new", healthy()).unwrap();
+        assert!(p.is_fresh("old") && p.is_fresh("new"));
+        assert!(!p.is_fresh("unknown"));
+        if let Some(past) = Instant::now().checked_sub(PATH_STALE_AFTER + Duration::from_secs(5)) {
+            p.paths.get_mut("old").unwrap().last_seen = Some(past);
+            assert!(!p.is_fresh("old"));
+            assert!(p.is_fresh("new"));
+        }
     }
 
     #[test]

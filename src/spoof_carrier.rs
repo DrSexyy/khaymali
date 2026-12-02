@@ -1287,7 +1287,7 @@ impl RawSpoofEngine {
                 match (&raw_rx).read(&mut buf) {
                     Ok(n) if n > 0 => {
                         if let Some(payload) = parse_spoof_ipv4_packet(&buf[..n], expected_tr, recv_port) {
-                            let target = *last_rx.lock().unwrap();
+                            let target = *last_rx.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(addr) = target {
                                 let _ = rt.block_on(udp_rx.send_to(payload, addr));
                             }
@@ -1304,7 +1304,7 @@ impl RawSpoofEngine {
             match timeout(Duration::from_millis(250), udp.recv_from(&mut ubuf)).await {
                 Ok(Ok((n, src))) => {
                     if self.cfg.role == SpoofRole::Local {
-                        *last_wg_client.lock().unwrap() = Some(src);
+                        *last_wg_client.lock().unwrap_or_else(|e| e.into_inner()) = Some(src);
                     }
                     if let Ok(pkt) = self.build_outbound(&ubuf[..n]) {
                         let _ = raw_tx.send_to(&pkt, &dst_sa);

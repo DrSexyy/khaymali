@@ -7,7 +7,7 @@
 //!   * Deterministic Certificate record size per `--camo-sni` (derived from `Sha256(sni)`) plus
 //!     exact 53-byte TLS 1.3 `Finished` records on both server and client flights.
 //!   * Lossless partial-read fallback handoff and explicit Clock Skew diagnostics (`CLOCK_SKEW_DROPPED`).
-//!   * Hard-capped fail-closed Replay cache (4096 entries).
+//!   * Hard-capped fail-closed Replay cache (65536 entries; only authenticated nonces are stored).
 
 use crate::fallback::{mirror_bidirectional, FallbackLimiter};
 use crate::shaper::TrafficShaper;
@@ -35,6 +35,10 @@ pub struct CamoCfg {
 }
 
 const MAX_SKEW_SECS: u64 = 120;
+/// Replay-cache cap. Only nonces that already passed HMAC auth are inserted, so an attacker cannot
+/// fill it; the cap only bounds legitimate volume. 4096 meant ~17 handshakes/s sustained over the
+/// 240 s window, so a mass reconnect after an outage could push real clients to the decoy.
+const REPLAY_CAP: usize = 65_536;
 const CAMO_HDR_TIMEOUT: Duration = Duration::from_secs(15);
 const CAMO_BODY_TIMEOUT: Duration = Duration::from_secs(15);
 const CAMO_HS_TIMEOUT: Duration = Duration::from_secs(20);
@@ -132,6 +136,28 @@ fn shuffle_exts(exts: &mut [(u16, Vec<u8>)]) {
     }
 }
 
+/// `--camo-sni` may be a comma-separated pool (`a.example,b.example`). A censor that blocks one
+/// SNI then only breaks a fraction of connections. Each hello picks one entry at random; the
+/// server never inspects the client's SNI, so no server-side change is needed.
+pub fn sni_list(spec: &str) -> Vec<&str> {
+    spec.split(',').map(str::trim).filter(|s| !s.is_empty()).collect()
+}
+
+/// First entry of the SNI pool (stable value for places that need exactly one: Host header,
+/// deterministic certificate-size seed).
+pub fn first_sni(spec: &str) -> &str {
+    sni_list(spec).first().copied().unwrap_or("")
+}
+
+fn pick_sni(spec: &str) -> &str {
+    let l = sni_list(spec);
+    match l.len() {
+        0 => "",
+        1 => l[0],
+        n => l[crate::util::rand_range(0, n - 1)],
+    }
+}
+
 pub fn build_client_hello(cfg: &CamoCfg, ts: u64) -> Vec<u8> {
     let (random, sid) = make_auth(&cfg.secret, ts);
     let key_share = ephemeral_x25519_pub();
@@ -143,7 +169,7 @@ pub fn build_client_hello(cfg: &CamoCfg, ts: u64) -> Vec<u8> {
     let mut exts: Vec<(u16, Vec<u8>)> = Vec::with_capacity(16);
 
     // 0x0000 server_name
-    let host = cfg.sni.as_bytes();
+    let host = pick_sni(&cfg.sni).as_bytes();
     let mut sn = Vec::with_capacity(host.len() + 5);
     put_u16(&mut sn, (host.len() + 3) as u16);
     sn.push(0);
@@ -337,15 +363,15 @@ impl Replay {
 
     pub fn check_and_insert(&self, nonce: &[u8]) -> bool {
         let Ok(key) = <[u8; 16]>::try_from(nonce) else { return false };
-        let mut m = self.0.lock().unwrap();
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if m.contains_key(&key) {
             return false;
         }
-        if m.len() >= 4096 {
+        if m.len() >= REPLAY_CAP {
             let ttl = Duration::from_secs(MAX_SKEW_SECS * 2);
             m.retain(|_, t| t.elapsed() < ttl);
             // Fail closed at the hard cap rather than allowing attacker-controlled growth.
-            if m.len() >= 4096 {
+            if m.len() >= REPLAY_CAP {
                 return false;
             }
         }
@@ -481,7 +507,7 @@ pub async fn server(
     let sni_seed = if cfg.sni.is_empty() {
         cfg.fallback.as_deref().unwrap_or("khaymali-default")
     } else {
-        cfg.sni.as_str()
+        first_sni(&cfg.sni)
     };
     tcp.write_all(&build_server_flight(&sid, sni_seed)).await?;
     let mut ccs = [0u8; 6];
@@ -498,7 +524,12 @@ pub async fn server(
 }
 
 pub async fn client(mut tcp: TcpStream, cfg: &CamoCfg) -> Result<BoxRw> {
-    tcp.write_all(&build_client_hello(cfg, now_unix())).await?;
+    let hello = build_client_hello(cfg, now_unix());
+    if crate::evasion::enabled() {
+        crate::evasion::write_fragmented(&mut tcp, &hello).await?;
+    } else {
+        tcp.write_all(&hello).await?;
+    }
     timeout(CAMO_HS_TIMEOUT, async {
         let (t, b) = read_record(&mut tcp).await?;
         if t != 0x16 || b.first() != Some(&2) {

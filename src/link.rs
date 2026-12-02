@@ -21,11 +21,11 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{
-    split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf,
+    split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf,
 };
 use tokio::net::TcpStream;
 use tokio::sync::OwnedSemaphorePermit;
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 
 pub const PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 const PROLOGUE_LINK: &[u8] = b"khaymali/link/1";
@@ -33,6 +33,12 @@ pub const PROLOGUE_BRIDGE: &[u8] = b"khaymali/bridge/1";
 /// Aligned plaintext chunk: `2 + CHUNK + 16 = 14354` bytes fits in 1 Camo record (15360) and 1 Bound frame (16384).
 pub const CHUNK: usize = 14 * 1024;
 const TAG: usize = 16;
+/// Max time to wait for the *next* frame on an established link before treating it as dead.
+/// A path that silently drops large chunks (PMTU blackhole/DPI) must not hang a carrier forever.
+const LINK_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(25);
+/// Read buffer per link: a frame is `2-byte length + body`; buffering lets both come from one
+/// `read` syscall instead of two, which cuts syscall count on the receive path roughly in half.
+const LINK_READ_BUF: usize = 32 * 1024;
 
 pub const MAX_HANDSHAKE_FRAME: usize = 2048;
 pub const MAX_LINK_FRAME: usize = 32 * 1024;
@@ -46,13 +52,26 @@ pub fn keygen() -> Result<(Vec<u8>, Vec<u8>)> {
     Ok((kp.private, kp.public))
 }
 
+/// Dead-peer budget: first keepalive probe after `KEEPALIVE_IDLE`, then `KEEPALIVE_PROBES` probes
+/// `KEEPALIVE_INTERVAL` apart. `TCP_USER_TIMEOUT` is set to the same total (RFC 5482 / Cloudflare
+/// guidance) so that a peer that vanishes while we still have unacknowledged data is also dropped
+/// after ~60 s instead of the kernel default of ~15 minutes of retransmissions.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const KEEPALIVE_PROBES: u32 = 3;
+
 pub fn tune(s: &TcpStream) {
     let _ = s.set_nodelay(true);
     let ka = socket2::TcpKeepalive::new()
-        .with_time(Duration::from_secs(30))
-        .with_interval(Duration::from_secs(10));
+        .with_time(KEEPALIVE_IDLE)
+        .with_interval(KEEPALIVE_INTERVAL);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let ka = ka.with_retries(KEEPALIVE_PROBES);
     let sock = socket2::SockRef::from(s);
     let _ = sock.set_tcp_keepalive(&ka);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let _ = sock.set_tcp_user_timeout(Some(KEEPALIVE_IDLE + KEEPALIVE_INTERVAL * KEEPALIVE_PROBES));
     // Larger send/recv buffers raise the bandwidth-delay product ceiling on high-BDP
     // paths (faster bulk transfer). Best-effort: kernel clamps to tcp_wmem/tcp_rmem max.
     // 1 MiB per direction is a good default for a tunnel; memory is allocated lazily
@@ -126,17 +145,17 @@ impl BridgeReplayCache {
     pub fn check_and_insert(&self, m1: &[u8]) -> bool {
         let key: [u8; 32] = Sha256::digest(m1).into();
         let now = Instant::now();
-        let mut m = self.seen.lock().unwrap();
+        let mut m = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         if m.contains_key(&key) {
             return false;
         }
         if m.len() >= self.cap {
             let ttl = self.ttl;
             m.retain(|_, t| now.saturating_duration_since(*t) < ttl);
+            // Fail closed at the hard cap (same policy as camo::Replay): never
+            // evict a still-fresh entry to make room for a new one.
             if m.len() >= self.cap {
-                if let Some(oldest_k) = m.iter().min_by_key(|(_, &t)| t).map(|(&k, _)| k) {
-                    m.remove(&oldest_k);
-                }
+                return false;
             }
         }
         m.insert(key, now);
@@ -144,12 +163,12 @@ impl BridgeReplayCache {
     }
 
     pub fn len(&self) -> usize {
-        self.seen.lock().unwrap().len()
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
 pub struct LinkReader {
-    s: ReadHalf<BoxRw>,
+    s: BufReader<ReadHalf<BoxRw>>,
     ts: Arc<StatelessTransportState>,
     n: u64,
     frame_buf: Vec<u8>,
@@ -236,7 +255,7 @@ impl Link {
         let now = Instant::now();
         Link {
             rd: LinkReader {
-                s: r,
+                s: BufReader::with_capacity(LINK_READ_BUF, r),
                 ts: ts.clone(),
                 n: 0,
                 frame_buf: vec![0u8; CHUNK + TAG],
@@ -336,6 +355,7 @@ impl Link {
 
         let up = async {
             let mut buf = vec![0u8; CHUNK];
+            let mut pacer = crate::util::Pacer::new();
             loop {
                 let lim = adaptive
                     .map(|a| a.current_chunk_size().min(CHUNK))
@@ -365,17 +385,19 @@ impl Link {
                     return Err(e.context(TunnelSide));
                 }
                 if let Some(a) = adaptive {
-                    let p_us = a.current_pacing_us();
-                    if p_us > 0 {
-                        sleep(Duration::from_micros(p_us)).await;
-                    }
+                    pacer.pace(a.current_pacing_us()).await;
                 }
             }
         };
         let down = async {
             let mut plain = vec![0u8; CHUNK + TAG];
             loop {
-                let n = match lr.recv_into(&mut plain).await {
+                let n = match timeout(LINK_IDLE_READ_TIMEOUT, lr.recv_into(&mut plain)).await.unwrap_or_else(|_elapsed| {
+                    Err(anyhow::Error::new(std::io::Error::new(
+                        ErrorKind::TimedOut,
+                        format!("link idle read timeout after {:?} (no frame received, carrier considered dead)", LINK_IDLE_READ_TIMEOUT),
+                    )))
+                }) {
                     Ok(n) => n,
                     Err(e) => {
                         if let Some(a) = adaptive {

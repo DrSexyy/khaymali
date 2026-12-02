@@ -104,18 +104,20 @@ impl Default for RecoveryController {
 
 impl RecoveryController {
     pub fn observe(&mut self, o: PathObservation, now: Instant) -> RecoveryDecision {
+        // Thresholds tightened for Iranian-style harsh paths (faster reaction to
+        // DPI resets, handshake failures and intermittent loss).
         let (pattern, action, confidence, cooldown) = if o.mtu_probe_failed {
-            (PathPattern::PmtuOrLargeFrameLoss, RecoveryAction::RecommendSmallerFrame, 90, Duration::from_secs(30))
-        } else if o.handshake_timeouts >= 2 || o.connect_failures >= 3 {
-            (PathPattern::HandshakeTimeout, RecoveryAction::TryAlternateExit, 85, Duration::from_secs(20))
-        } else if o.resets >= 2 {
-            (PathPattern::EarlyReset, RecoveryAction::ReconnectWithBackoff, 80, Duration::from_secs(15))
-        } else if o.stalls >= 2 {
-            (PathPattern::MidStreamStall, RecoveryAction::ReconnectWithBackoff, 78, Duration::from_secs(20))
-        } else if o.loss_per_mille >= 80 || (o.baseline_rtt_ms > 0 && o.rtt_ms > o.baseline_rtt_ms.saturating_mul(3)) {
-            (PathPattern::IntermittentLoss, RecoveryAction::RecommendPacing, 75, Duration::from_secs(20))
-        } else if o.queue_depth >= 32 || (o.baseline_rtt_ms > 0 && o.rtt_ms > o.baseline_rtt_ms.saturating_mul(2)) {
-            (PathPattern::CongestionOrQueueing, RecoveryAction::ReduceConcurrency, 70, Duration::from_secs(30))
+            (PathPattern::PmtuOrLargeFrameLoss, RecoveryAction::RecommendSmallerFrame, 92, Duration::from_secs(25))
+        } else if o.handshake_timeouts >= 1 || o.connect_failures >= 2 {
+            (PathPattern::HandshakeTimeout, RecoveryAction::TryAlternateExit, 88, Duration::from_secs(15))
+        } else if o.resets >= 1 {
+            (PathPattern::EarlyReset, RecoveryAction::ReconnectWithBackoff, 84, Duration::from_secs(12))
+        } else if o.stalls >= 1 {
+            (PathPattern::MidStreamStall, RecoveryAction::ReconnectWithBackoff, 80, Duration::from_secs(15))
+        } else if o.loss_per_mille >= 50 || (o.baseline_rtt_ms > 0 && o.rtt_ms > o.baseline_rtt_ms.saturating_mul(2)) {
+            (PathPattern::IntermittentLoss, RecoveryAction::RecommendPacing, 78, Duration::from_secs(15))
+        } else if o.queue_depth >= 24 || (o.baseline_rtt_ms > 0 && o.rtt_ms > o.baseline_rtt_ms.saturating_mul(18) / 10) {
+            (PathPattern::CongestionOrQueueing, RecoveryAction::ReduceConcurrency, 72, Duration::from_secs(25))
         } else {
             (PathPattern::Healthy, RecoveryAction::Keep, 95, Duration::from_secs(5))
         };
@@ -126,7 +128,7 @@ impl RecoveryController {
         }
         self.consecutive_bad = self.consecutive_bad.saturating_add(1);
 
-        // Hysteresis: require repeated observations before triggering disruptive recovery.
+        // Keep a short hysteresis so a single glitch does not thrash the tunnel.
         let action = if self.consecutive_bad < 2 {
             RecoveryAction::Keep
         } else if let Some((previous, at)) = self.last_action {
@@ -473,7 +475,7 @@ impl AdaptiveRuntime {
     /// Fit the horizon-specific risk calibrator from an independently labeled validation set.
     /// No probability is exposed until this operation succeeds.
     pub fn fit_risk_calibrator(&self, examples: &[crate::intelligence::CalibrationExample]) -> bool {
-        self.state.lock().unwrap().intelligence.fit_calibrator(examples)
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).intelligence.fit_calibrator(examples)
     }
 
     pub fn set_harsh_nlp_mode(&self, mode: PolicyMode) {
@@ -502,7 +504,7 @@ impl AdaptiveRuntime {
     }
 
     pub fn reload_nlp_model(&self) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let ok = st.nlp_advisor.reload_configured_model();
         if ok {
             stats::NLP_ONLINE_UPDATES.store(st.nlp_advisor.nlp().online_updates_total() as u64, Relaxed);
@@ -512,7 +514,7 @@ impl AdaptiveRuntime {
     }
 
     pub fn reload_risk_calibrator(&self) -> bool {
-        self.state.lock().unwrap().intelligence.reload_calibrator()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).intelligence.reload_calibrator()
     }
 
     pub fn promote_nlp_candidate(
@@ -522,7 +524,7 @@ impl AdaptiveRuntime {
         min_accuracy_gain_pp: f64,
         max_false_positive_increase_pp: f64,
     ) -> crate::kani_nlp::CandidatePromotionDecision {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let decision = st.nlp_advisor.evaluate_and_promote_candidate(
             holdout, min_samples, min_accuracy_gain_pp, max_false_positive_increase_pp);
         if decision == crate::kani_nlp::CandidatePromotionDecision::Promoted {
@@ -533,7 +535,7 @@ impl AdaptiveRuntime {
     }
 
     pub fn rollback_nlp_model(&self) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let ok = st.nlp_advisor.rollback_promoted_model();
         if ok {
             stats::NLP_ONLINE_UPDATES.store(st.nlp_advisor.nlp().online_updates_total() as u64, Relaxed);
@@ -543,7 +545,7 @@ impl AdaptiveRuntime {
     }
 
     pub fn reset_nlp_online_weights(&self) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let persisted = st.nlp_advisor.reset_online_learning_and_persist();
         st.last_nlp_intent = NetIntent::Healthy;
         st.last_nlp_action = DiagnosticAction::KeepNormal;
@@ -578,19 +580,25 @@ impl AdaptiveRuntime {
     }
 
     pub fn path_score(&self, path_id: &str) -> Option<(f64, u64)> {
-        self.state.lock().unwrap().intelligence.score_for_path(path_id)
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).intelligence.score_for_path(path_id)
     }
 
     pub fn ranked_paths(&self) -> Vec<PathRanking> {
-        self.state.lock().unwrap().intelligence.rank_paths()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).intelligence.rank_paths()
+    }
+
+    /// Network context for the TransportRegistry optimization core:
+    /// (loss_per_mille, max_rtt_ms, censor_pressure 0.0–1.0).
+    pub fn network_context(&self) -> (u16, f64, f64) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).intelligence.network_context()
     }
 
     pub fn calibration_samples(&self) -> usize {
-        self.state.lock().unwrap().intelligence.calibration_samples()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).intelligence.calibration_samples()
     }
 
     pub fn export_calibration_tsv(&self) -> String {
-        self.state.lock().unwrap().intelligence.export_calibration_tsv()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).intelligence.export_calibration_tsv()
     }
 
     pub fn record_at_with_path_and_log(
@@ -602,7 +610,7 @@ impl AdaptiveRuntime {
         log: Option<&str>,
     ) -> RecoveryDecision {
         let path_id = if path_id.trim().is_empty() || path_id.len() > 96 { "runtime-default" } else { path_id };
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
 
         while let Some((ts, _)) = st.window.front() {
             if now.saturating_duration_since(*ts) > Duration::from_secs(30) || st.window.len() >= 128 {
@@ -823,6 +831,11 @@ impl AdaptiveRuntime {
                 st.ewma_goodput_kbps = gp;
             }
             let intelligence_report = path_sample.and_then(|sample| st.intelligence.observe(path_id, sample, now));
+            if intelligence_report.is_some() {
+                let (loss_pm, rtt, pressure) = st.intelligence.network_context();
+                crate::transport_engine::TransportRegistry::global()
+                    .ingest_intelligence_context(loss_pm, rtt, pressure);
+            }
             st.last_intelligence = intelligence_report;
             if let Some(ref report) = st.last_intelligence {
                 stats::INTELLIGENCE_MODE.store(match report.mode {
@@ -1054,7 +1067,7 @@ impl AdaptiveRuntime {
     }
 
     pub fn snapshot(&self) -> AdaptiveSnapshot {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         AdaptiveSnapshot {
             pattern: st.last_decision.pattern,
             action: st.last_decision.action,
@@ -1215,7 +1228,7 @@ mod tests {
         TEST_FORCE_ACTIVE.store(false, Relaxed);
         let c = rt.current_chunk_size();
         assert!((CHUNK_SURVIVAL..=CHUNK_NORMAL).contains(&c));
-        assert!(rt.state.lock().unwrap().nlp_guard.pending.is_none(), "no change left unevaluated");
+        assert!(rt.state.lock().unwrap_or_else(|e| e.into_inner()).nlp_guard.pending.is_none(), "no change left unevaluated");
     }
 
     #[test]

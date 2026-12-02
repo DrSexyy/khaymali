@@ -96,7 +96,7 @@ impl DialRouter {
     }
 
     pub fn set_mode(&self, mode: DialMode) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.mode = mode;
         match mode {
             DialMode::Gre => {
@@ -111,7 +111,7 @@ impl DialRouter {
     }
 
     pub fn current_addr(&self) -> String {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match g.active {
             ActiveRoute::Gre => g.gre_addr.clone(),
             ActiveRoute::Public => g.public_addr.clone(),
@@ -124,7 +124,7 @@ impl DialRouter {
         gre_probe_ok: bool,
         session_connected: bool,
     ) -> Option<ActiveRoute> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.mode != DialMode::Auto {
             return None;
         }
@@ -169,7 +169,7 @@ impl DialRouter {
     }
 
     pub fn note_gre_connect_failed(&self, now: Instant) -> bool {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.mode == DialMode::Auto && g.active == ActiveRoute::Gre {
             g.active = ActiveRoute::Public;
             g.gre_ok_streak = 0;
@@ -184,7 +184,7 @@ impl DialRouter {
     }
 
     pub fn snapshot(&self, now: Instant) -> DialRouteSnapshot {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let lock_remaining_secs = g
             .gre_locked_until
             .and_then(|u| u.checked_duration_since(now))

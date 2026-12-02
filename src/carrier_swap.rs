@@ -460,12 +460,10 @@ impl ForeignSwapAgent {
 
     pub async fn serve_listener(self: Arc<Self>, listener: TcpListener) -> Result<()> {
         loop {
-            // Transient accept error must not silently kill the swap listener.
             let (mut stream, _) = match listener.accept().await {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("[carrier-swap] accept: {e}");
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    crate::util::accept_error_pause(&e).await;
                     continue;
                 }
             };
@@ -484,7 +482,7 @@ impl ForeignSwapAgent {
                 }
                 match (method.as_str(), path.as_str()) {
                     ("GET", "/api/peer/swap-status") => {
-                        let st = agent.state.lock().unwrap().clone();
+                        let st = agent.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         let out = Json::obj()
                             .set("state", st.state)
                             .set("carrier", st.carrier)
@@ -505,7 +503,7 @@ impl ForeignSwapAgent {
                         };
                         let choice = CarrierChoice::parse(&format!("{}:{}", req.engine, req.transport)).unwrap();
                         let seq_opt = {
-                            let mut st = agent.state.lock().unwrap();
+                            let mut st = agent.state.lock().unwrap_or_else(|e| e.into_inner());
                             if st.state == "switching" {
                                 None
                             } else {
@@ -541,7 +539,7 @@ impl ForeignSwapAgent {
                                 sleep(delay).await;
                             }
                             let res = (ag.apply_fn)(&choice, &req);
-                            let mut st = ag.state.lock().unwrap();
+                            let mut st = ag.state.lock().unwrap_or_else(|e| e.into_inner());
                             if st.seq != seq {
                                 return;
                             }
@@ -929,7 +927,7 @@ mod tests {
         let agent = ForeignSwapAgent::new(
             secret.clone(),
             Arc::new(move |choice, _req| {
-                *fc_clone.lock().unwrap() = choice.id();
+                *fc_clone.lock().unwrap_or_else(|e| e.into_inner()) = choice.id();
                 Ok(())
             }),
         );
@@ -960,14 +958,14 @@ mod tests {
                 state_path: None,
             },
             move |_t, c| {
-                *lc.lock().unwrap() = c.id();
+                *lc.lock().unwrap_or_else(|e| e.into_inner()) = c.id();
                 Ok(())
             },
-            |_t, c| *foreign_carrier.lock().unwrap() == c.id(),
+            |_t, c| *foreign_carrier.lock().unwrap_or_else(|e| e.into_inner()) == c.id(),
         )
         .await;
         assert_eq!(job_ok.state, "ok");
-        assert_eq!(*local_carrier.lock().unwrap(), "backhaul:tcpmux");
+        assert_eq!(*local_carrier.lock().unwrap_or_else(|e| e.into_inner()), "backhaul:tcpmux");
 
         // 2. Verify fails -> automatic revert of BOTH Iran and Foreign back to frp:tcp
         let mut t2 = sample_tunnel();
@@ -986,7 +984,7 @@ mod tests {
                 state_path: None,
             },
             move |_t, c| {
-                *lc2.lock().unwrap() = c.id();
+                *lc2.lock().unwrap_or_else(|e| e.into_inner()) = c.id();
                 Ok(())
             },
             // Only frp:tcp ever links -> quic fails verify, revert to frp:tcp succeeds
@@ -995,6 +993,6 @@ mod tests {
         .await;
         assert_eq!(job_rev.state, "reverted");
         assert!(job_rev.reverted_foreign);
-        assert_eq!(*local_carrier.lock().unwrap(), "frp:tcp");
+        assert_eq!(*local_carrier.lock().unwrap_or_else(|e| e.into_inner()), "frp:tcp");
     }
 }

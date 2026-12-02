@@ -20,7 +20,7 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory www >/dev/null 2>&1 & P
 EX=$("$B" keygen); EXPK=$(echo "$EX" | awk '/public/{print $2}'); EXSK=$(echo "$EX" | awk '/private/{print $2}')
 EN=$("$B" keygen); ENPK=$(echo "$EN" | awk '/public/{print $2}'); ENSK=$(echo "$EN" | awk '/private/{print $2}')
 sleep 1
-start_exit() { KHAYMALI_KEY=$EXSK "$B" exit --listen 127.0.0.1:4470 --allow "$ENPK" --allow-private >/dev/null 2>exit.log & EXIT_PID=$!; }
+start_exit() { KHAYMALI_KEY=$EXSK "$B" exit --listen 127.0.0.1:4470 --allow "$ENPK" --allow-private >/dev/null 2>exit.log & EXIT_PID=$!; PIDS="$PIDS $EXIT_PID"; }   # tracked: cleanup must kill every exit it started (it used to leak one on port 4470)
 start_exit
 KHAYMALI_KEY=$ENSK "$B" entry --socks 127.0.0.1:1090 --exit-pub "$EXPK" --exit 127.0.0.1:4470 --pool 4 \
   --metrics 127.0.0.1:9190 --control "$T/entry.sock" --adapt-state "$T/adapt.state" 2>entry.log & PIDS="$PIDS $!"

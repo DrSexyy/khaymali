@@ -521,12 +521,19 @@ pub fn write_atomic(path: &str, data: &[u8]) -> Result<()> {
         }
     }
     let tmp = format!("{path}.tmp.{}", std::process::id());
-    std::fs::write(&tmp, data)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        // Created 0600 from the first byte: the old write-then-chmod left a window in which a
+        // secret-bearing file was readable under the default umask.
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.write_all(data)?;
+        drop(f);
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
+    #[cfg(not(unix))]
+    std::fs::write(&tmp, data)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
 }

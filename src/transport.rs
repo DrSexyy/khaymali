@@ -24,7 +24,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 use tokio::io::{duplex, split, AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 pub const PROTO_VERSION: u8 = 1;
@@ -83,6 +82,9 @@ pub trait Transport: Send + Sync {
     fn dial<'a>(&'a self, addr: &'a str) -> Pin<Box<dyn Future<Output = Result<BoxRw>> + Send + 'a>>;
 }
 
+/// Delay before the next resolved address is raced (see `util::connect_race`).
+const RACE_STAGGER: Duration = Duration::from_millis(250);
+
 pub struct TcpTransport {
     pub connect_timeout: Duration,
 }
@@ -94,7 +96,7 @@ impl Transport for TcpTransport {
 
     fn dial<'a>(&'a self, addr: &'a str) -> Pin<Box<dyn Future<Output = Result<BoxRw>> + Send + 'a>> {
         Box::pin(async move {
-            let tcp = timeout(self.connect_timeout, TcpStream::connect(addr)).await??;
+            let tcp = timeout(self.connect_timeout, crate::util::connect_race(addr, RACE_STAGGER)).await??;
             link::tune(&tcp);
             Ok(Box::new(tcp) as BoxRw)
         })
@@ -113,7 +115,7 @@ impl Transport for CamoTransport {
 
     fn dial<'a>(&'a self, addr: &'a str) -> Pin<Box<dyn Future<Output = Result<BoxRw>> + Send + 'a>> {
         Box::pin(async move {
-            let tcp = timeout(self.connect_timeout, TcpStream::connect(addr)).await??;
+            let tcp = timeout(self.connect_timeout, crate::util::connect_race(addr, RACE_STAGGER)).await??;
             link::tune(&tcp);
             camo::client(tcp, &self.cfg).await
         })
@@ -267,7 +269,7 @@ impl Transport for AutoTransport {
                         return Ok(s);
                     }
                 }
-                let tcp = timeout(stage_timeout, TcpStream::connect(auto_addr)).await??;
+                let tcp = timeout(stage_timeout, crate::util::connect_race(auto_addr, RACE_STAGGER)).await??;
                 link::tune(&tcp);
                 return match &self.camo {
                     Some(cfg) => camo::client(tcp, cfg).await,
@@ -297,7 +299,7 @@ impl Transport for AutoTransport {
                 return udp_transport::connect(udp_addr, &self.udp_auth_key, self.connect_timeout).await;
             }
             let clean = addr.strip_prefix("tcp://").unwrap_or(addr);
-            let tcp = timeout(self.connect_timeout, TcpStream::connect(clean)).await??;
+            let tcp = timeout(self.connect_timeout, crate::util::connect_race(clean, RACE_STAGGER)).await??;
             link::tune(&tcp);
             match &self.camo {
                 Some(cfg) => camo::client(tcp, cfg).await,

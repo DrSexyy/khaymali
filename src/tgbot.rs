@@ -4,7 +4,7 @@
 //!
 //! Commands: /status /pool /health /autopilot /backups /drain ADDR /undrain ADDR /failback /help
 //!
-//! Safety: only the listed admin chat ids are answered (everyone else is ignored silently and
+//! Safety: only the listed admin ids (matched against the SENDER id, so private chats work and groups are not a bypass) are answered (everyone else is ignored silently and
 //! logged), commands are a fixed set (nothing is ever run through a shell), and the bot talks to
 //! the Entry only through its local control socket. Telegram is reached with the system `curl`
 //! (long polling); the token goes to curl through a config on stdin, never on the command line.
@@ -27,6 +27,16 @@ pub enum Cmd {
     Unknown(String),
 }
 
+/// Exit address argument: host/IP[:port] only (letters, digits, `.:-_[]`), at most 255 chars.
+pub fn valid_addr(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 255 && s.chars().all(|c| c.is_ascii_alphanumeric() || ".:-_[]".contains(c))
+}
+
+/// Seconds to wait after `n` consecutive failed polls: 3, 6, 12, 24, 48, then 60.
+pub fn backoff_secs(n: u32) -> u64 {
+    3u64.saturating_mul(1u64 << n.saturating_sub(1).min(5)).min(60)
+}
+
 pub fn parse_command(text: &str) -> Option<Cmd> {
     let t = text.trim();
     if !t.starts_with('/') {
@@ -43,8 +53,8 @@ pub fn parse_command(text: &str) -> Option<Cmd> {
         "health" => Cmd::Health,
         "autopilot" => Cmd::Autopilot,
         "backups" => Cmd::Backups,
-        "drain" if !arg.is_empty() => Cmd::Drain(arg),
-        "undrain" if !arg.is_empty() => Cmd::Undrain(arg),
+        "drain" if valid_addr(&arg) => Cmd::Drain(arg),
+        "undrain" if valid_addr(&arg) => Cmd::Undrain(arg),
         "failback" => Cmd::Failback,
         other => Cmd::Unknown(other.to_string()),
     })
@@ -67,6 +77,9 @@ pub fn help_text() -> String {
 pub struct Update {
     pub id: i64,
     pub chat: i64,
+    /// Sender's user id (falls back to `chat` when Telegram omits it). Authorization uses this,
+    /// not the chat id, so listing a group id never lets every group member steer the tunnel.
+    pub from: i64,
     pub text: String,
 }
 
@@ -87,8 +100,9 @@ pub fn parse_updates(body: &str) -> (Vec<Update>, Option<i64>) {
         if let Some(m) = u.get("message") {
             let chat = m.get("chat").map(|c| c.i64_of("id")).unwrap_or(0);
             let text = m.str_of("text");
+            let from = m.get("from").map(|f| f.i64_of("id")).filter(|f| *f != 0).unwrap_or(chat);
             if chat != 0 && !text.is_empty() {
-                out.push(Update { id, chat, text });
+                out.push(Update { id, chat, from, text });
             }
         }
     }
@@ -179,33 +193,55 @@ where
     Fut: std::future::Future<Output = String>,
 {
     let mut offset: i64 = 0;
+    let mut fails: u32 = 0;
     eprintln!("[tgbot] running for {} admin chat(s)", admins.len());
     loop {
         let t = token.clone();
         let off = offset;
-        let body = tokio::task::spawn_blocking(move || {
+        // A failed poll must never end the bot: log, back off, try again.
+        let body = match tokio::task::spawn_blocking(move || {
             api_call(&t, "getUpdates", &[("timeout", "25".into()), ("offset", off.to_string())], 40)
         })
-        .await??;
+        .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => {
+                eprintln!("[tgbot] poll failed: {e}");
+                String::new()
+            }
+            Err(e) => {
+                eprintln!("[tgbot] poll worker failed: {e}");
+                String::new()
+            }
+        };
+        let api_ok = Json::parse(&body).map(|j| j.bool_of("ok")).unwrap_or(false);
         let (updates, next) = parse_updates(&body);
         if let Some(n) = next {
             offset = n;
         }
-        if updates.is_empty() && next.is_none() {
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await; // network trouble: do not spin
+        if api_ok {
+            fails = 0; // a normal long-poll timeout (no updates) is healthy: poll again at once
+        } else {
+            fails = fails.saturating_add(1);
+            tokio::time::sleep(std::time::Duration::from_secs(backoff_secs(fails))).await;
         }
         for u in updates {
             let Some(cmd) = parse_command(&u.text) else { continue };
-            if !is_admin(&admins, u.chat) {
-                eprintln!("[tgbot] ignored command from non-admin chat {}", u.chat);
+            if !is_admin(&admins, u.from) {
+                eprintln!("[tgbot] ignored command from non-admin user {} (chat {})", u.from, u.chat);
                 continue;
             }
             let reply = clip(&handle(cmd).await);
             let t = token.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            match tokio::task::spawn_blocking(move || {
                 api_call(&t, "sendMessage", &[("chat_id", u.chat.to_string()), ("text", reply)], 15)
             })
-            .await;
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => eprintln!("[tgbot] send failed: {e}"),
+                Err(e) => eprintln!("[tgbot] send worker failed: {e}"),
+            }
         }
     }
 }
@@ -232,11 +268,27 @@ mod tests {
           {"update_id":12,"edited_message":{"chat":{"id":1},"text":"x"}}]}"#;
         let (u, next) = parse_updates(body);
         assert_eq!(u.len(), 2);
-        assert_eq!(u[0], Update { id: 10, chat: 555, text: "/status".into() });
+        assert_eq!(u[0], Update { id: 10, chat: 555, from: 555, text: "/status".into() });
         assert_eq!(u[1].chat, -100);
         assert_eq!(next, Some(13));
         assert_eq!(parse_updates("garbage"), (vec![], None));
         assert_eq!(parse_updates(r#"{"ok":false}"#), (vec![], None));
+    }
+
+    #[test]
+    fn sender_id_is_used_for_groups() {
+        let body = r#"{"ok":true,"result":[{"update_id":1,"message":{"chat":{"id":-100},"from":{"id":42},"text":"/status"}}]}"#;
+        let (u, _) = parse_updates(body);
+        assert_eq!((u[0].chat, u[0].from), (-100, 42));
+    }
+
+    #[test]
+    fn addr_validation_and_backoff() {
+        assert!(valid_addr("1.2.3.4:443") && valid_addr("[::1]:443") && valid_addr("exit-1.example.com"));
+        assert!(!valid_addr("") && !valid_addr("a\"b") && !valid_addr("a b\n") && !valid_addr(&"a".repeat(256)));
+        assert_eq!(parse_command("/drain a\"b"), Some(Cmd::Unknown("drain".into())));
+        assert_eq!((backoff_secs(1), backoff_secs(2), backoff_secs(3)), (3, 6, 12));
+        assert_eq!((backoff_secs(6), backoff_secs(500), backoff_secs(0)), (60, 60, 3));
     }
 
     #[test]

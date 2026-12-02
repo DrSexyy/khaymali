@@ -111,7 +111,7 @@ pub struct BridgeHsGuard {
 
 impl Drop for BridgeHsGuard {
     fn drop(&mut self) {
-        let mut g = self.limiter.state.lock().unwrap();
+        let mut g = self.limiter.state.lock().unwrap_or_else(|e| e.into_inner());
         g.0 = g.0.saturating_sub(1);
         if let Some(c) = g.1.get_mut(&self.prefix) {
             *c = c.saturating_sub(1);
@@ -133,7 +133,7 @@ impl BridgeHandshakeLimiter {
 
     pub fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<BridgeHsGuard> {
         let prefix = ip_prefix_key(ip);
-        let mut g = self.state.lock().unwrap();
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if g.0 >= self.max_total {
             stats::BRIDGE_HS_REJECTED.fetch_add(1, Relaxed);
             return None;
@@ -172,8 +172,12 @@ impl LinkPool {
         })
     }
 
+    fn ready_len(&self) -> usize {
+        self.q.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     fn try_push(&self, lk: Link) -> Result<(), Link> {
-        let mut q = self.q.lock().unwrap();
+        let mut q = self.q.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() >= self.cap {
             return Err(lk);
         }
@@ -204,7 +208,7 @@ impl LinkPool {
     }
 
     fn try_pop(&self) -> Option<Link> {
-        let mut q = self.q.lock().unwrap();
+        let mut q = self.q.lock().unwrap_or_else(|e| e.into_inner());
         let l = q.pop_front();
         stats::LINKS_READY.store(q.len() as i64, Relaxed);
         drop(q);
@@ -227,7 +231,7 @@ impl LinkPool {
     }
 
     fn evict_expired_and_pop_for_check(&self, max_age: Duration, check_after: Duration) -> Option<Link> {
-        let mut q = self.q.lock().unwrap();
+        let mut q = self.q.lock().unwrap_or_else(|e| e.into_inner());
         let before = q.len();
         q.retain(|l| l.age() <= max_age);
         let mut candidate = None;
@@ -314,13 +318,13 @@ impl MuxPool {
     }
 
     fn pick_least_loaded(&self) -> Option<Arc<MuxCarrier>> {
-        let mut list = self.carriers.lock().unwrap();
+        let mut list = self.carriers.lock().unwrap_or_else(|e| e.into_inner());
         list.retain(|c| c.is_usable());
         list.iter().min_by_key(|c| c.load()).cloned()
     }
 
     fn insert(&self, c: Arc<MuxCarrier>) {
-        let mut list = self.carriers.lock().unwrap();
+        let mut list = self.carriers.lock().unwrap_or_else(|e| e.into_inner());
         list.retain(|x| x.is_usable());
         if list.len() < MAX_MUX_CARRIERS.max(self.target_carriers) {
             list.push(c);
@@ -328,7 +332,7 @@ impl MuxPool {
     }
 
     fn needs_more(&self) -> bool {
-        let mut list = self.carriers.lock().unwrap();
+        let mut list = self.carriers.lock().unwrap_or_else(|e| e.into_inner());
         list.retain(|c| c.is_usable());
         if list.len() < self.target_carriers {
             return true;
@@ -344,7 +348,11 @@ impl MuxPool {
         adaptive: &AdaptiveRuntime,
     ) -> Option<Arc<MuxCarrier>> {
         if let Some(carrier) = self.pick_least_loaded() {
-            if !self.needs_more() || carrier.load() < 2 {
+            // Growth because of load is done in the background by `warm`: a request must never wait
+            // for a brand-new carrier's handshake when a working one is already there (that made the
+            // first burst of short requests several seconds slower on every carrier type).
+            let below_target = self.carriers.lock().unwrap_or_else(|e| e.into_inner()).len() < self.target_carriers;
+            if !below_target || carrier.load() < 2 {
                 return Some(carrier);
             }
         }
@@ -367,12 +375,8 @@ impl MuxPool {
         direct: Option<&DirectDialer>,
         adaptive: &AdaptiveRuntime,
     ) {
-        {
-            let mut list = self.carriers.lock().unwrap();
-            list.retain(|x| x.is_usable());
-            if list.len() >= self.target_carriers {
-                return;
-            }
+        if !self.needs_more() {
+            return; // at target and not overloaded
         }
         if let Ok(_gate) = self.open_gate.try_acquire() {
             if let Acquired::Link(lk) = acquire(pool, cfg, direct, adaptive, &[3]).await {
@@ -499,6 +503,13 @@ pub async fn run(cfg: EntryCfg) -> Result<()> {
     if let Some(m) = cfg.metrics.clone() {
         tokio::spawn(stats::serve(m, Some(exits.clone())));
     }
+    control::spawn_signal_handler(ctl.clone());
+    crate::netwatch::spawn(
+        cfg.exits
+            .iter()
+            .filter_map(|raw| crate::pool::parse_exit_spec(raw).ok().map(|(a, _)| a))
+            .collect(),
+    );
     if let Some(sock) = cfg.control.clone() {
         tokio::spawn(control::serve(sock, ctl.clone()));
     }
@@ -517,7 +528,9 @@ pub async fn run(cfg: EntryCfg) -> Result<()> {
                 .max(Duration::from_secs(5));
             while !ctl_sw.is_draining() {
                 tokio::select! {
-                    _ = sleep(Duration::from_secs(8)) => {}
+                    // 5.5-10.5 s instead of a fixed 8 s: a perfectly periodic probe is a beacon
+                    // fingerprint for traffic analysis.
+                    _ = sleep(Duration::from_millis(crate::util::rand_range(5_500, 10_500) as u64)) => {}
                     _ = ctl_sw.drain_notify.notified() => break,
                 }
                 for _ in 0..4 {
@@ -546,9 +559,12 @@ pub async fn run(cfg: EntryCfg) -> Result<()> {
                 tokio::select! {
                     _ = ctl_le.drain_notify.notified() => break,
                     res = el.accept() => {
-                        let Ok((s, peer)) = res else {
-                            sleep(Duration::from_millis(200)).await;
-                            continue;
+                        let (s, peer) = match res {
+                            Ok(v) => v,
+                            Err(e) => {
+                                crate::util::accept_error_pause(&e).await;
+                                continue;
+                            }
                         };
                         let Ok(permit) = active_exit_sem.clone().try_acquire_owned() else {
                             drop(s);
@@ -608,8 +624,7 @@ pub async fn run(cfg: EntryCfg) -> Result<()> {
                                 });
                             }
                             Err(e) => {
-                                eprintln!("[entry] accept error: {e}");
-                                sleep(Duration::from_millis(200)).await;
+                                crate::util::accept_error_pause(&e).await;
                             }
                         }
                     }
@@ -682,6 +697,24 @@ pub async fn run(cfg: EntryCfg) -> Result<()> {
                 probe,
             ));
         }
+        // Soft optimizer + foreign-path guardian + 2h Telegram digest (never cuts live streams).
+        {
+            let (ex, ad) = (exits.clone(), adaptive.clone());
+            let alerts = crate::alerts::Alerts::new(cfg.alerts.clone());
+            tokio::spawn(crate::live_ops::run_soft_optimizer_with_alerts(
+                ex,
+                ad,
+                crate::live_ops::SOFT_OPT_INTERVAL,
+                alerts,
+            ));
+        }
+        // Startup brief so the operator sees what is running after setup.
+        eprintln!("{}", crate::live_ops::render_brief(
+            "entry",
+            Some(&exits),
+            Some(&adaptive),
+            cfg.autopilot_state.as_deref(),
+        ));
         for idx in 0..dialers {
             let (cfg, pool, exits, tx_impl, adaptive, ctl, adapt) = (
                 cfg.clone(),
@@ -721,7 +754,7 @@ pub async fn run(cfg: EntryCfg) -> Result<()> {
                                 adapt.tuning().backoff_max,
                             );
                             tokio::select! {
-                                _ = sleep(wait) => {}
+                                _ = crate::netwatch::sleep_or_wake(wait) => {}
                                 _ = ctl.drain_notify.notified() => return,
                             }
                         }
@@ -755,7 +788,7 @@ pub async fn run(cfg: EntryCfg) -> Result<()> {
         tokio::spawn(async move {
             while !ctl_w.is_draining() {
                 tokio::select! {
-                    _ = sleep(Duration::from_millis(700)) => {}
+                    _ = sleep(Duration::from_millis(250)) => {}
                     _ = ctl_w.drain_notify.notified() => break,
                 }
                 mp_w.warm(&pool_w, &cfg_w, dir_w.as_deref(), &adp_w).await;
@@ -862,9 +895,12 @@ pub async fn run(cfg: EntryCfg) -> Result<()> {
                         tokio::select! {
                             _ = ctl.drain_notify.notified() => break,
                             res = fl.accept() => {
-                                let Ok((c, peer)) = res else {
-                                    sleep(Duration::from_millis(200)).await;
-                                    continue;
+                                let (c, peer) = match res {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        crate::util::accept_error_pause(&e).await;
+                                        continue;
+                                    }
                                 };
                                 if fstate.quota_reached() || !fstate.enabled.load(Relaxed) {
                                     drop(c);
@@ -931,7 +967,7 @@ pub async fn run(cfg: EntryCfg) -> Result<()> {
                                     continue;
                                 }
                                 let pkt = buf[..n].to_vec();
-                                let existing = sessions.lock().unwrap().get(&peer).cloned();
+                                let existing = sessions.lock().unwrap_or_else(|e| e.into_inner()).get(&peer).cloned();
                                 if let Some(tx) = existing {
                                     let _ = tx.try_send(pkt);
                                     continue;
@@ -941,7 +977,7 @@ pub async fn run(cfg: EntryCfg) -> Result<()> {
                                 };
                                 let (tx_pkt, rx_pkt) = mpsc::channel::<Vec<u8>>(64);
                                 let _ = tx_pkt.try_send(pkt);
-                                sessions.lock().unwrap().insert(peer, tx_pkt);
+                                sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(peer, tx_pkt);
                                 let (pool, cfg, direct, adaptive, fstate, usock_c, sessions_c, prefix_c) = (
                                     pool.clone(),
                                     cfg.clone(),
@@ -968,7 +1004,7 @@ pub async fn run(cfg: EntryCfg) -> Result<()> {
                                             stats::log_err_rl(&format!("[entry] forward udp {peer}: {e}"));
                                         }
                                     }
-                                    sessions_c.lock().unwrap().remove(&peer);
+                                    sessions_c.lock().unwrap_or_else(|e| e.into_inner()).remove(&peer);
                                 });
                             }
                         }
@@ -1008,12 +1044,11 @@ pub async fn run(cfg: EntryCfg) -> Result<()> {
             }
             res = l.accept() => {
                 // A transient accept error (EMFILE under load / disconnect storm) must
-                // NOT kill the whole Entry process: log, back off, keep serving.
+                // NOT kill the whole Entry process: log if it is pressure, back off, keep serving.
                 let (c, _) = match res {
                     Ok(v) => v,
                     Err(e) => {
-                        stats::log_err_rl(&format!("[entry] socks accept: {e}"));
-                        sleep(Duration::from_millis(200)).await;
+                        crate::util::accept_error_pause(&e).await;
                         continue;
                     }
                 };
@@ -1420,10 +1455,16 @@ async fn handle_socks(
                     r
                 }
                 Acquired::Refused => {
+                    stats::log_err_rl("[entry] SOCKS CONNECT refused by the exit (target unreachable or refused)");
                     reply(&mut c, 5, None).await;
                     Ok(())
                 }
                 Acquired::Unavailable => {
+                    stats::log_err_rl(&format!(
+                        "[entry] SOCKS CONNECT failed: no usable link after {} ms (pool ready={})",
+                        t_open.elapsed().as_millis(),
+                        pool.ready_len()
+                    ));
                     reply(&mut c, 1, None).await;
                     bail!("no link available")
                 }
@@ -1550,7 +1591,7 @@ mod tests {
 
         let srv = tokio::spawn(async move {
             let (mut s, _) = l.accept().await.unwrap();
-            assert!(timeout(Duration::from_millis(120), socks_handshake(&mut s)).await.is_err());
+            assert!(timeout(Duration::from_millis(250), socks_handshake(&mut s)).await.is_err());
 
             let (mut s2, _) = l.accept().await.unwrap();
             assert!(socks_handshake(&mut s2).await.is_err());
@@ -1561,7 +1602,7 @@ mod tests {
 
         let mut c1 = TcpStream::connect(addr).await.unwrap();
         c1.write_all(&[5]).await.unwrap();
-        sleep(Duration::from_millis(160)).await;
+        sleep(Duration::from_millis(400)).await;
         drop(c1);
 
         let mut c2 = TcpStream::connect(addr).await.unwrap();

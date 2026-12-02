@@ -55,7 +55,7 @@ impl FallbackLease {
 
 impl Drop for FallbackLease {
     fn drop(&mut self) {
-        let mut map = self.limiter.active.lock().unwrap();
+        let mut map = self.limiter.active.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(&self.id);
         stats::FALLBACK_ACTIVE.store(map.len() as i64, Relaxed);
     }
@@ -98,7 +98,7 @@ impl FallbackLimiter {
 
     pub fn acquire(self: &Arc<Self>, ip: IpAddr) -> FallbackLease {
         let prefix = ip_prefix_key(ip);
-        let mut map = self.active.lock().unwrap();
+        let mut map = self.active.lock().unwrap_or_else(|e| e.into_inner());
 
         let ip_count = map.values().filter(|e| e.ip == ip).count();
         let prefix_count = map.values().filter(|e| e.prefix == prefix).count();
@@ -142,11 +142,11 @@ impl FallbackLimiter {
     }
 
     pub fn count_for_prefix(&self, prefix: PrefixKey) -> usize {
-        self.active.lock().unwrap().values().filter(|e| e.prefix == prefix).count()
+        self.active.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|e| e.prefix == prefix).count()
     }
 
     pub fn active_count(&self) -> usize {
-        self.active.lock().unwrap().len()
+        self.active.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 

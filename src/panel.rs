@@ -265,9 +265,12 @@ pub async fn serve(
     };
     eprintln!("[panel] resource panel on http://{addr} (role={role})");
     loop {
-        let Ok((mut c, _)) = l.accept().await else {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            continue;
+        let (mut c, _) = match l.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                crate::util::accept_error_pause(&e).await;
+                continue;
+            }
         };
         let ctl = ctl.clone();
         tokio::spawn(async move {

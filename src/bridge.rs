@@ -98,6 +98,7 @@ pub async fn run(cfg: BridgeCfg) -> Result<()> {
     if let Some(p) = cfg.panel.clone() {
         tokio::spawn(crate::panel::serve(p, "bridge", Some(ctl.clone())));
     }
+    control::spawn_signal_handler(ctl.clone());
 
     let cfg = Arc::new(cfg);
     let mut hs = vec![];

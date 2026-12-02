@@ -82,8 +82,9 @@ pub fn save_tunnels(list: &[SavedTunnel]) -> Result<()> {
             t.proto, t.dev, t.local, t.remote, t.my_ip, t.peer_ip, t.mtu, port
         ));
     }
-    fs::write(tunnels_file(), format!("[{}]", parts.join(",")))?;
-    Ok(())
+    // Atomic (temp file + rename): a power cut mid-write used to truncate tunnels.json and lose
+    // every saved tunnel at the next boot.
+    crate::hjson::write_atomic(&tunnels_file().to_string_lossy(), format!("[{}]", parts.join(",")).as_bytes())
 }
 
 pub fn add_tunnel(t: SavedTunnel) -> Result<()> {
@@ -93,20 +94,49 @@ pub fn add_tunnel(t: SavedTunnel) -> Result<()> {
     save_tunnels(&list)
 }
 
+/// Restores every saved tunnel. At boot the public address can appear a moment after
+/// `network-online.target`, and the old single attempt left the tunnel down until someone noticed,
+/// so each tunnel gets up to 5 attempts 3 s apart. Returns an error if any tunnel never came up,
+/// so `systemctl status` shows the failure instead of a green "restored".
 pub fn restore_all() -> Result<()> {
+    let mut failed = 0usize;
     for t in load_tunnels() {
         println!("[*] Restoring {} ({})", t.dev, t.proto);
-        if let Err(e) = TunnelDriver::setup(
-            &t.proto, &t.dev, &t.local, &t.remote, &t.my_ip, &t.peer_ip, t.mtu, t.port,
-        ) {
-            eprintln!("[!] restore {}: {e}", t.dev);
+        let mut last = None;
+        for attempt in 1..=5 {
+            match TunnelDriver::setup(&t.proto, &t.dev, &t.local, &t.remote, &t.my_ip, &t.peer_ip, t.mtu, t.port) {
+                Ok(()) => {
+                    last = None;
+                    break;
+                }
+                Err(e) => {
+                    last = Some(e);
+                    if attempt < 5 {
+                        std::thread::sleep(std::time::Duration::from_secs(3));
+                    }
+                }
+            }
         }
+        if let Some(e) = last {
+            eprintln!("[!] restore {}: {e}", t.dev);
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        anyhow::bail!("{failed} tunnel(s) could not be restored");
     }
     Ok(())
 }
 
 pub fn install_restore_service() -> Result<()> {
-    let unit = "\
+    // Use the binary that is actually running: the hardcoded /usr/local/bin path made the unit fail
+    // at boot (tunnels silently not restored) when khaymali is installed anywhere else.
+    let bin = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| "/usr/local/bin/khaymali".into());
+    let unit = format!(
+        "\
 [Unit]
 Description=Restore Khaymali classic tunnels
 After=network-online.target
@@ -114,12 +144,13 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/khaymali tunnels-restore
+ExecStart={bin} tunnels-restore
 RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target
-";
+"
+    );
     fs::write(RESTORE_UNIT, unit)?;
     let _ = sysrun::run(&["systemctl".into(), "daemon-reload".into()]);
     let out = sysrun::run(&["systemctl".into(), "enable".into(), RESTORE_SERVICE.into()]);

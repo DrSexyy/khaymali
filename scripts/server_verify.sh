@@ -147,6 +147,8 @@ step scripts-selftest 300 bash tests/scripts_selftest.sh
 step manager-tests 300 bash tests/manager.sh
 step intelligence-cli 300 bash tests/intelligence_cli.sh "$BIN"
 step eof-e2e 600 bash tests/eof_e2e.sh "$BIN"
+step latency-e2e 900 bash tests/latency_e2e.sh "$BIN"
+step protocol-matrix 900 bash tests/protocol_matrix.sh "$BIN"
 step pool-e2e 600 bash tests/pool_e2e.sh "$BIN"
 step autopilot-e2e 600 bash tests/autopilot_e2e.sh "$BIN"
 step suite-e2e 600 bash tests/khaymali_suite_e2e.sh "$BIN"

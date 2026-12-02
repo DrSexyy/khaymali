@@ -165,9 +165,10 @@ fn usage() {
   khaymali light [--config PATH]        run Khaymali Light data plane
   khaymali check-code <HEX_PUBKEY>      print UI tag, 12-char check code & full SHA-256 fingerprint
   khaymali join-code --endpoint HOST:PORT --exit-pub PUB [--transport auto|udp|ktunnel|camo|tcp]
-                     [--camo-sni NAME] [--camo-secret HEX] [--forward 443,2052]
+                     [--camo-sni NAME[,NAME2,...]] [--camo-secret HEX] [--forward 443,2052]
   khaymali parse-join <JOIN_CODE>       decode a khaymali://v1?... join code into CLI flags
   khaymali status [--control SOCK]      query live status from running service control socket
+  khaymali brief [--control SOCK]       live brief: intelligence + autopilot + paths (after setup)
   khaymali forward add|ls|rm ...        manage live port forwards on running Entry
   khaymali tgbot --token T --admin CHAT_ID   Telegram control bot (admin chats only)
   khaymali backup run|list|verify|restore     encrypted config backups (--pass-file, --dir, --keep)
@@ -217,7 +218,7 @@ fn usage() {
                   [--bridge-listen ADDR --allow-bridge BRIDGE_PUB [--allow-bridge ...] [--require-channel-binding]]
                   [--exit HOST:PORT|auto://|udp://|ktunnel://|ws://|wss://|ssh://|spoof://...[;w=N;p=N;max=N;standby;drain] [--exit ...]]
                   [--pool-mode failover|balance|sticky|latency|least] [--failback auto|manual]
-                  [--autopilot [--ap-down MIN] [--ap-cooldown MIN] [--ap-per-day N] [--ap-no-path-test]
+                  [--autopilot|--no-autopilot] [--ap-down MIN] [--ap-cooldown MIN] [--ap-per-day N] [--ap-no-path-test]
                                 [--ap-quiet FROM-TO] [--ap-carriers tcp,udp,ktunnel,ws,wss,ssh,spoof,auto] [--ap-state FILE|off]]
                   [--alert-webhook URL] [--alert-telegram BOT_TOKEN:CHAT_ID] [--alert-proxy socks5h://127.0.0.1:1088]
                   [--egress-bridge 127.0.0.1:1088] [--dial-mode auto|gre|public --dial-gre-addr IP:PORT --dial-public-addr IP:PORT]
@@ -252,6 +253,7 @@ fn adapt_state_path(a: &Args, role: &str) -> Option<String> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    stats::init_process_start();
     // `khaymali status | head`, `... | grep -q`: when the reader closes early, Rust's `println!`
     // panics with "Broken pipe" and prints a backtrace. A closed pipe on the main thread is not an
     // error worth a panic, so leave quietly (worker-thread panics keep the default handler).
@@ -436,6 +438,16 @@ sha256:     {}",
             }
             #[cfg(not(unix))]
             bail!("status command requires Unix domain sockets");
+        }
+        "brief" | "live" => {
+            #[cfg(unix)]
+            {
+                let sock = a.get("control").unwrap_or_else(|| "/run/khaymali/entry.sock".to_string());
+                let resp = send_control_rpc(&sock, "{\"method\":\"brief\"}").await?;
+                print!("{resp}");
+            }
+            #[cfg(not(unix))]
+            bail!("brief command requires Unix domain sockets");
         }
         "forward" => {
             #[cfg(unix)]
@@ -1653,7 +1665,11 @@ action:     {}",
                 pool_policy,
                 autopilot: {
                     let alerts_on = !alert_cfg.is_empty();
-                    if a.flag("autopilot") {
+                    // Strongest default: full autopilot when 2+ exits, unless --no-autopilot.
+                    // Single exit or alerts-only → monitor_only so operator still gets signals.
+                    let multi_exit = a.all("exit").len() >= 2;
+                    let want_ap = a.flag("autopilot") || (multi_exit && !a.flag("no-autopilot"));
+                    if want_ap {
                         let quiet = match a.get("ap-quiet") {
                             Some(q) => {
                                 let (x, y) = q.split_once('-').context("--ap-quiet FROM-TO, e.g. 2-5")?;
@@ -1666,13 +1682,13 @@ action:     {}",
                             None => None,
                         };
                         Some(autopilot::Limits {
-                            down_min: a.num("ap-down", 5).clamp(1, 720) as u64,
-                            cooldown_min: a.num("ap-cooldown", 30).clamp(1, 1440) as u64,
-                            per_day: a.num("ap-per-day", 6).clamp(1, 24) as u32,
+                            down_min: a.num("ap-down", 3).clamp(1, 720) as u64,
+                            cooldown_min: a.num("ap-cooldown", 20).clamp(1, 1440) as u64,
+                            per_day: a.num("ap-per-day", 12).clamp(1, 48) as u32,
                             path_test: !a.flag("ap-no-path-test"),
                             quiet,
                             allowed: a.get("ap-carriers").map(|c| c.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default(),
-                            tz_offset_min: std::env::var("KHAYMALI_TZ_OFFSET_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+                            tz_offset_min: util::detect_tz_offset_min(),
                             monitor_only: false,
                             ..Default::default()
                         })

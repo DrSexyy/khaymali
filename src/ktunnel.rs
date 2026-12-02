@@ -377,7 +377,7 @@ impl KtunnelListener {
         tokio::spawn(async move {
             loop {
                 sleep(Duration::from_secs(10)).await;
-                let mut map = pending_sw.lock().unwrap();
+                let mut map = pending_sw.lock().unwrap_or_else(|e| e.into_inner());
                 map.retain(|_, p| p.created.elapsed() < SESSION_IDLE_TTL);
             }
         });
@@ -449,7 +449,7 @@ impl KtunnelListener {
                     };
 
                     let ready_subflows = {
-                        let mut map = pending_c.lock().unwrap();
+                        let mut map = pending_c.lock().unwrap_or_else(|e| e.into_inner());
                         if map.len() >= 1024 && !map.contains_key(&session_id) {
                             return;
                         }

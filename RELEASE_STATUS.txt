@@ -1,4 +1,4 @@
-Khaymali Tunnel v0.22.7 — Optimized Final Release (2026-11-28)
+Khaymali Tunnel v0.22.8 — Optimized Final Release (2026-11-28)
 =====================================================================================
 This package merges the v0.22.7 security hardening with professional packaging
 improvements from the 0.22.6 readiness pass.
@@ -36,3 +36,25 @@ Build recommendation:
   cargo build --release --features full
   # or minimal / most secure:
   cargo build --release --no-default-features --features core,session-resume
+
+
+---- v0.22.8 verification (sandbox: 1 CPU core, Rust 1.75 via --ignore-rust-version, lockfile pins for that toolchain) ----
+cargo test                    174 unit + 22 security: pass
+tests/latency_e2e.sh          6/6 on 0.22.8; on the uploaded 0.22.7: 3 of 6 fail (13/20, 15/20, 11/15)
+tests/eof_e2e.sh 4/4   pool_e2e.sh 5/5   autopilot_e2e.sh 6/6   integration.sh 14/14
+tests/chaos.sh 14/14 (no process left on 4470)   manager.sh 43/43   khaymali_suite_e2e.sh pass   intelligence_cli pass
+NOT verified here: netem on a real kernel (tc), gre-tunnel step that failed on one 1-core server (log needed),
+real Telegram delivery, real Iran<->abroad path, multi-core stress. Re-run scripts/server_verify.sh on your servers.
+
+Stress (tests/stress_harsh.sh, 200/250/300 clients, REPEATS=1, shadow, 5 profiles): clean, lat300_jit100,
+loss25_retx 100% at all three levels; hostile_mix 100/67/80%.
+OPEN: throttle_256k is erratic on BOTH the uploaded 0.22.7 and 0.22.8 (single steps drop to 0% while the
+next one reaches ~90%; repeated runs: 0.22.7 56/98/42/0/92/89%, 0.22.8 76/82/0/78/0/92%). Not caused by the
+attach fix; cause not found. pmtu_drop_4k (the proxy deletes bytes inside a TCP stream) was not re-run.
+
+Protocol matrix (tests/protocol_matrix.sh, loopback, 1 core, no impairment): all 8 carriers 20/20 small requests and 60/60
+concurrent. Bulk 8 MB loopback speed: tcp / camo / ws / wss ~115-180 MB/s, udp+arq ~25-45 MB/s, ktunnel ~37 MB/s.
+p95 of the 60-concurrent burst varies 50 ms .. 2.7 s between runs of the SAME config on this 1-core box (CPU contention):
+do not read performance conclusions from it; run the matrix on a multi-core server.
+Bulk integrity is checked by size only. Not covered by the matrix: auto://, ssh://, spoof://, gre/tun modes (root).
+Throttle profile after background growth: 9 steps 100/20/60/99/100/100/100/100/100 % (no 0% step).

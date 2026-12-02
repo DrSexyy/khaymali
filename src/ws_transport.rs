@@ -208,34 +208,29 @@ async fn write_ws_frame<W: AsyncWrite + Unpin>(
     payload: &[u8],
     mask: bool,
 ) -> Result<()> {
-    let mut hdr = Vec::with_capacity(14);
-    hdr.push(0x80 | (opcode & 0x0F));
-    let mask_bit = if mask { 0x80u8 } else { 0x00u8 };
+    // One buffer, one write: header and payload used to go out as two writes, which over
+    // wss meant a tiny TLS record (header only) before every data record.
     let len = payload.len();
+    let mut frame = Vec::with_capacity(14 + len);
+    frame.push(0x80 | (opcode & 0x0F));
+    let mask_bit = if mask { 0x80u8 } else { 0x00u8 };
     if len <= 125 {
-        hdr.push(mask_bit | (len as u8));
+        frame.push(mask_bit | (len as u8));
     } else if len <= 65535 {
-        hdr.push(mask_bit | 126);
-        hdr.extend_from_slice(&(len as u16).to_be_bytes());
+        frame.push(mask_bit | 126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
     } else {
-        hdr.push(mask_bit | 127);
-        hdr.extend_from_slice(&(len as u64).to_be_bytes());
+        frame.push(mask_bit | 127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
     }
     if mask {
         let mk = rand_bytes::<4>();
-        hdr.extend_from_slice(&mk);
-        w.write_all(&hdr).await?;
-        let mut masked = payload.to_vec();
-        for (i, b) in masked.iter_mut().enumerate() {
-            *b ^= mk[i & 3];
-        }
-        w.write_all(&masked).await?;
+        frame.extend_from_slice(&mk);
+        frame.extend(payload.iter().enumerate().map(|(i, b)| *b ^ mk[i & 3]));
     } else {
-        w.write_all(&hdr).await?;
-        if !payload.is_empty() {
-            w.write_all(payload).await?;
-        }
+        frame.extend_from_slice(payload);
     }
+    w.write_all(&frame).await?;
     w.flush().await?;
     Ok(())
 }
@@ -438,10 +433,14 @@ pub async fn connect_wss(
     connect_timeout: Duration,
 ) -> Result<BoxRw> {
     let clean = addr.strip_prefix("wss://").unwrap_or(addr);
-    let tcp = timeout(connect_timeout, TcpStream::connect(clean)).await??;
+    let tcp = timeout(
+        connect_timeout,
+        crate::util::connect_race(clean, std::time::Duration::from_millis(250)),
+    )
+    .await??;
     link::tune(&tcp);
     let tls_stream = timeout(connect_timeout, camo::client(tcp, camo_cfg)).await??;
-    let host_hdr = if camo_cfg.sni.is_empty() { clean } else { camo_cfg.sni.as_str() };
+    let host_hdr = if camo_cfg.sni.is_empty() { clean } else { crate::camo::first_sni(&camo_cfg.sni) };
     timeout(
         connect_timeout,
         client_upgrade(tls_stream, host_hdr, &camo_cfg.secret, true),
@@ -506,6 +505,21 @@ mod tests {
         let raw = b"khaymali-tunnel-v0.18";
         let enc = b64url_encode(raw);
         assert_eq!(b64_decode(&enc).unwrap(), raw);
+    }
+
+    #[tokio::test]
+    async fn frame_roundtrip_masked_and_unmasked_all_length_classes() {
+        for &mask in &[false, true] {
+            for &n in &[0usize, 1, 125, 126, 300, 65535] {
+                let payload: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+                let mut wire: Vec<u8> = Vec::new();
+                write_ws_frame(&mut wire, 0x02, &payload, mask).await.unwrap();
+                let mut rd: &[u8] = &wire;
+                let (op, got) = read_ws_frame(&mut rd).await.unwrap();
+                assert_eq!((op, got), (0x02, payload), "mask={mask} n={n}");
+                assert!(rd.is_empty(), "frame must be consumed exactly");
+            }
+        }
     }
 
     #[tokio::test]

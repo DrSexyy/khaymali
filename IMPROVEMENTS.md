@@ -142,3 +142,37 @@ integrations/linux-tunnel-manager/
 - Khaymali Light binary/service fully renamed and cleaned
 - Ready for practical use alongside main Khaymali
 
+
+
+## v0.22.10 — Intelligence & Optimization Core Upgrade (2026-11-29)
+
+### Transport Engine (optimization core)
+- Full adaptive scoring for **all 12 carriers** with rich capability profiles
+- `NetworkContext` ingestion from intelligence (loss / RTT / censor pressure)
+- Multi-path APIs: `select_top_n`, `select_failover_group` (diversity-aware)
+- Adaptive hysteresis (faster switch when candidate is dramatically better)
+- `ingest_intelligence_context` bridge for live feedback loop
+
+### Intelligence
+- Severity formula retuned for Iranian-style paths (higher weight on loss, retransmit, connect failure)
+- Path quality score improved (stronger goodput + explicit loss/jitter penalties)
+- Faster evidence ramp so rankings react sooner
+- `network_context()` + `aggregate_stress()` to feed the optimization core
+- Degradation detection threshold lowered (55 instead of 65)
+
+### Health
+- Path-intel tiebreaker weight increased to ±35% (was ±20%)
+- Fewer observations required before intel influences selection
+
+### Harsh NLP
+- Regime weights more sensitive to DPI resets and severe throttling
+- LossyBurst → prefers `kcp-fec` with higher FEC
+- DpiReset → prefers `wss` camo
+- SevereThrottling → prefers `spoof-wg` + aggressive FEC
+- Lower confidence threshold (0.48) and shorter rollback lockout (120s)
+
+### Recovery
+- Faster reaction thresholds for handshake failure, resets, stalls and loss
+- Better suited to active-probing / intermittent Iranian paths
+
+All changes are backward-compatible. Existing callers of `select_best` continue to work.

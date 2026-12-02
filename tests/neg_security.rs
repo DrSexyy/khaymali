@@ -147,7 +147,7 @@ async fn neg_04_socks5_slowloris_and_malformed() {
 
     let srv = tokio::spawn(async move {
         let (mut s1, _) = l.accept().await.unwrap();
-        assert!(timeout(Duration::from_millis(120), entry::socks_handshake(&mut s1)).await.is_err());
+        assert!(timeout(Duration::from_millis(250), entry::socks_handshake(&mut s1)).await.is_err());
 
         let (mut s2, _) = l.accept().await.unwrap();
         assert!(entry::socks_handshake(&mut s2).await.is_err());
@@ -158,7 +158,7 @@ async fn neg_04_socks5_slowloris_and_malformed() {
 
     let mut c1 = TcpStream::connect(addr).await.unwrap();
     c1.write_all(&[5]).await.unwrap();
-    sleep(Duration::from_millis(160)).await;
+    sleep(Duration::from_millis(400)).await;
     drop(c1);
 
     let mut c2 = TcpStream::connect(addr).await.unwrap();

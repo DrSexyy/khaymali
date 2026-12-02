@@ -113,7 +113,7 @@ impl Alerts {
     /// Fire and forget. At most one message per second so a flapping tunnel cannot flood a chat.
     pub fn send(&self, text: &str) {
         {
-            let mut l = self.last.lock().unwrap();
+            let mut l = self.last.lock().unwrap_or_else(|e| e.into_inner());
             if l.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
                 return;
             }

@@ -114,6 +114,56 @@ impl ControlState {
     }
 }
 
+/// Upper bound for a signal-triggered drain. Kept below the units' `TimeoutStopSec=20` so the
+/// process leaves on its own terms instead of being SIGKILLed by systemd.
+const SIGNAL_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(18);
+
+/// Turns `SIGTERM` / `SIGINT` into the same graceful drain the control socket offers.
+///
+/// Before this, `systemctl stop|restart` killed the process on the spot and cut every live
+/// stream, even though the drain machinery already existed. Now: first signal => stop accepting and
+/// let active streams finish (the roles' own 15 s drain window); a second signal, or
+/// [`SIGNAL_DRAIN_DEADLINE`], forces the exit. `trigger_drain` is re-sent every 500 ms because
+/// `Notify::notify_waiters` only wakes tasks that are waiting at that instant.
+pub fn spawn_signal_handler(ctl: Arc<ControlState>) {
+    #[cfg(unix)]
+    tokio::spawn(async move {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (Ok(mut term), Ok(mut int)) =
+            (signal(SignalKind::terminate()), signal(SignalKind::interrupt()))
+        else {
+            eprintln!("[signal] cannot install SIGTERM/SIGINT handlers; shutdown will not drain");
+            return;
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+        eprintln!("[signal] shutdown requested: draining active streams (send again to force exit)");
+        let deadline = Instant::now() + SIGNAL_DRAIN_DEADLINE;
+        loop {
+            ctl.trigger_drain();
+            tokio::select! {
+                _ = term.recv() => {
+                    eprintln!("[signal] second signal: exiting immediately");
+                    std::process::exit(143);
+                }
+                _ = int.recv() => {
+                    eprintln!("[signal] second signal: exiting immediately");
+                    std::process::exit(130);
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+            }
+            if Instant::now() >= deadline {
+                eprintln!("[signal] drain deadline reached: exiting");
+                std::process::exit(0);
+            }
+        }
+    });
+    #[cfg(not(unix))]
+    let _ = ctl;
+}
+
 /// Escape-aware, string-boundary-safe top-level JSON string field extractor.
 /// Properly handles escaped quotes (`\"`), backslashes (`\\`), and avoids matching
 /// duplicate keys embedded inside other string values.
@@ -222,12 +272,18 @@ mod unix_impl {
         s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r")
     }
 
-    /// SPEC §4: the control plane is read-only + `drain` only. Any RPC that would mutate
-    /// keys, allowlists, or destination policy is denied here (never dispatched).
+    /// SPEC §24 / threat model: control plane is read-only inspection + `drain` only.
+    /// Policy-mutating RPCs require `KHAYMALI_CONTROL_MUTATE=1` (opt-in for operators).
+    fn mutate_allowed() -> bool {
+        match std::env::var("KHAYMALI_CONTROL_MUTATE") {
+            Ok(v) => matches!(v.as_str(), "1" | "true" | "yes" | "on"),
+            Err(_) => false,
+        }
+    }
+
     fn deny_mutate(method: &str) -> String {
         format!(
-            "{{\"ok\":false,\"error\":\"mutate_denied\",\"method\":\"{}\"}}\n",
-            esc_json(method)
+            "{{\"ok\":false,\"error\":\"mutate_denied\",\"method\":\"{method}\",\"hint\":\"set KHAYMALI_CONTROL_MUTATE=1 to enable policy-changing RPCs (SPEC read-only by default)\"}}\n"
         )
     }
 
@@ -364,6 +420,7 @@ mod unix_impl {
                 format!("{{\"ok\":true,\"forwards\":[{}]}}\n", items.join(","))
             }
             "forwards.add" => {
+                if !mutate_allowed() { return deny_mutate("forwards.add"); }
                 let spec_str = extract_json_str(line, "spec").unwrap_or_default();
                 if let Some(fwds) = &st.forwards {
                     match crate::forward::ForwardSpec::parse_many(&spec_str) {
@@ -381,6 +438,7 @@ mod unix_impl {
                 }
             }
             "forwards.remove" => {
+                if !mutate_allowed() { return deny_mutate("forwards.remove"); }
                 let port = extract_json_str(line, "port").unwrap_or_default();
                 if let Some(fwds) = &st.forwards {
                     let removed = fwds.remove_by_port(&port);
@@ -402,6 +460,7 @@ mod unix_impl {
                 )
             }
             "kani.reset" => {
+                if !mutate_allowed() { return deny_mutate("kani.reset"); }
                 if let Some(a) = &st.adaptive {
                     let persisted = a.reset_nlp_online_weights();
                     format!("{{\"ok\":true,\"reset\":\"online_delta_cleared\",\"persisted\":{}}}\n", persisted)
@@ -410,14 +469,17 @@ mod unix_impl {
                 }
             }
             "kani.reload" => {
+                if !mutate_allowed() { return deny_mutate("kani.reload"); }
                 let ok = st.adaptive.as_ref().map(|a| a.reload_nlp_model()).unwrap_or(false);
                 format!("{{\"ok\":{},\"reloaded\":\"nlp_model\"}}\n", ok)
             }
             "intelligence.reload_calibrator" => {
+                if !mutate_allowed() { return deny_mutate("intelligence.reload_calibrator"); }
                 let ok = st.adaptive.as_ref().map(|a| a.reload_risk_calibrator()).unwrap_or(false);
                 format!("{{\"ok\":{},\"reloaded\":\"risk_calibrator\"}}\n", ok)
             }
             "kani.rollback" => {
+                if !mutate_allowed() { return deny_mutate("kani.rollback"); }
                 let ok = st.adaptive.as_ref().map(|a| a.rollback_nlp_model()).unwrap_or(false);
                 format!("{{\"ok\":{},\"rolled_back\":\"nlp_model\"}}\n", ok)
             }
@@ -476,6 +538,8 @@ mod unix_impl {
                 None => "{\"ok\":false,\"error\":\"no_exits\"}\n".to_string(),
             },
             "pool.drain" | "pool.undrain" => {
+                // E0308 fix: deny_mutate takes &str, not the owned String `method`.
+                if !mutate_allowed() { return deny_mutate(&method); }
                 let addr = extract_json_str(line, "addr").unwrap_or_default();
                 let on = method == "pool.drain";
                 match st.exits.as_ref() {
@@ -483,14 +547,18 @@ mod unix_impl {
                     _ => "{\"ok\":false,\"error\":\"unknown_member (declare it with ;w= or --pool-mode)\"}\n".to_string(),
                 }
             }
-            "pool.failback" => match st.exits.as_ref() {
-                Some(e) => {
-                    e.fail_back_now();
-                    "{\"ok\":true,\"failback\":true}\n".to_string()
+            "pool.failback" => {
+                if !mutate_allowed() { return deny_mutate("pool.failback"); }
+                match st.exits.as_ref() {
+                    Some(e) => {
+                        e.fail_back_now();
+                        "{\"ok\":true,\"failback\":true}\n".to_string()
+                    }
+                    None => "{\"ok\":false,\"error\":\"no_exits\"}\n".to_string(),
                 }
-                None => "{\"ok\":false,\"error\":\"no_exits\"}\n".to_string(),
             },
             "carrier.swap" => {
+                if !mutate_allowed() { return deny_mutate("carrier.swap"); }
                 let target = extract_json_str(line, "addr").unwrap_or_default();
                 match st.exits.as_ref() {
                     Some(e) => {
@@ -522,6 +590,7 @@ mod unix_impl {
                 None => "{\"ok\":false,\"error\":\"dial_router_not_configured\"}\n".to_string(),
             },
             "dial.set" => {
+                if !mutate_allowed() { return deny_mutate("dial.set"); }
                 let mode_str = extract_json_str(line, "mode").unwrap_or_default();
                 match (st.dial_router.as_ref(), DialMode::parse(&mode_str)) {
                     (Some(dr), Ok(m)) => {
@@ -552,6 +621,7 @@ mod unix_impl {
                 None => "{\"ok\":false,\"error\":\"adaptive_disabled\"}\n".to_string(),
             },
             "harsh_nlp.mode" => {
+                if !mutate_allowed() { return deny_mutate("harsh_nlp.mode"); }
                 let m = extract_json_str(line, "mode").unwrap_or_else(|| "shadow".into());
                 let parsed = crate::harsh_nlp::PolicyMode::parse(&m);
                 match st.adaptive.as_ref() {
@@ -567,9 +637,16 @@ mod unix_impl {
                 st.trigger_drain();
                 "{\"ok\":true,\"draining\":true}\n".to_string()
             }
-            // SPEC §4 / §8 Test #10: mutating RPCs are explicitly denied (never executed).
+            // SPEC §4 / §8 Test #10: mutating RPCs without an implementation are denied
+            // like every other policy mutation (respect the operator opt-in override).
             "peers.add" | "peers.revoke" | "peers.remove" | "policy.set" | "keys.add"
-            | "keys.remove" | "exit.add" | "exit.remove" => deny_mutate(&method),
+            | "keys.remove" | "exit.add" | "exit.remove" => {
+                if !mutate_allowed() {
+                    deny_mutate(&method)
+                } else {
+                    "{\"ok\":false,\"error\":\"not_implemented\"}\n".to_string()
+                }
+            }
             _ => "{\"ok\":false,\"error\":\"unknown_method\"}\n".to_string(),
         }
     }
@@ -591,11 +668,12 @@ mod unix_impl {
         eprintln!("[control] unix://{path} (mode 0600, SO_PEERCRED enforced)");
         let sem = Arc::new(Semaphore::new(MAX_RPC_CONNS));
         loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                // Transient accept error (e.g. EMFILE under load): back off instead of
-                // spinning at 100% CPU on a permanently failing accept().
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                continue;
+            let stream = match listener.accept().await {
+                Ok((s, _)) => s,
+                Err(e) => {
+                    crate::util::accept_error_pause(&e).await;
+                    continue;
+                }
             };
             if !peer_authorized(&stream) {
                 drop(stream);

@@ -24,7 +24,7 @@ ask(){ local p="$1" d="${2:-}" v; read -rp "$p${d:+ [$d]}: " v; v=$(trim "$v"); 
 lc(){ tr '[:upper:]' '[:lower:]' <<<"$1"; }
 need_root(){ [ "$(id -u)" = 0 ] || { err "run as root"; exit 1; }; }
 has_role(){ [ -f "$ETC/$1.conf" ]; }
-roles(){ for r in exit entry bridge; do has_role $r && echo $r; done; }
+roles(){ for r in exit entry bridge; do has_role $r && echo $r; done; return 0; }  # return 0: the last has_role failing must not look like an error
 metrics_port(){ case $1 in exit) echo 9110;; entry) echo 9109;; bridge) echo 9111;; esac; }
 valid_key(){ [[ "$1" =~ ^[0-9a-f]{64}$ ]]; }
 valid_ipv4(){ local IFS=.; local -a o; read -ra o <<<"$1"; [ ${#o[@]} = 4 ] || return 1
@@ -444,8 +444,8 @@ item(){ printf "  ${c_r}%4s)${c_0} ${c_b}%-22s${c_0} ${c_d}%s${c_0}\n" "$1" "$2"
 section(){ echo; echo "  ${c_m}${c_b}$*${c_0}"; }
 header(){ clear 2>/dev/null; banner; echo "${c_d}$LINE${c_0}"; status_strip; echo "${c_d}$LINE${c_0}"; [ -n "${1:-}" ] && echo "  ${c_c}${c_b}>> $1${c_0}"; }
 choice(){ local v; read -rp "$(printf '\n  %sEnter your choice%s %s: ' "$c_b" "$c_0" "${1:-}")" v; lc "$(trim "$v")"; }
-role_pick(){ local n; n=$(roles | wc -l); [ "$n" = 0 ] && { warn "set up a role first"; return 1; }
-  [ "$n" = 1 ] && { roles; return; }; lc "$(ask "Role ($(roles | xargs))" "$(roles | head -1)")"; }
+role_pick(){ local n; n=$(roles | wc -l); [ "$n" = 0 ] && { warn "set up a role first (no exit/entry/bridge .conf in $ETC)" >&2; return 1; }
+  [ "$n" = 1 ] && { roles; return 0; }; lc "$(ask "Role ($(roles | xargs))" "$(roles | head -1)")"; }
 
 menu_setup(){ while true; do header "Setup"
   section "Install a role on THIS server"
@@ -470,12 +470,76 @@ menu_manage(){ while true; do header "Manage"
   item 8 "Keys / join code"  "allowed keys, add/delete, new bridge"
   item 9 "Port forwards"     "443 | 2053/udp | 8080=80 | ranges"
   item 10 "Edit config"      "opens editor, auto-rollback on failure"
+  item 11 "Telegram bot"     "paste token + chat id, auto-reconnect service"
   item 0 "Back"              ""
-  case $(choice "[0-10]") in
+  case $(choice "[0-11]") in
     1) status;; 2) if command -v khaymali-tui >/dev/null; then khaymali-tui; else warn "khaymali-tui not installed"; fi;;
     3) logs;; 4) r=$(role_pick) && journalctl -u "khaymali-$r" -f -o cat;;
-    5) svc start;; 6) svc restart;; 7) svc stop;; 8) manage_keys;; 9) forwards;; 10) edit_cfg;;
+    5) svc start;; 6) svc restart;; 7) svc stop;; 8) manage_keys;; 9) forwards;; 10) edit_cfg;; 11) menu_tgbot;;
     0|b|"") return;; *) warn "unknown choice";; esac; pause; done; }
+
+menu_tgbot(){
+  local role="" tok admin sock unit s
+  if [ "$(roles | wc -l)" = 0 ]; then
+    # No role .conf in $ETC. Do not return silently: fall back to a control socket that exists.
+    s=$(ls /run/khaymali/*.sock 2>/dev/null | head -1)
+    warn "no exit/entry/bridge config in $ETC; using a control socket instead"
+    sock=$(ask "Control socket path" "${s:-/run/khaymali/entry.sock}")
+    [ -n "$sock" ] || { warn "control socket required"; return 1; }
+  else
+    role=$(role_pick) || return 1
+    [ -n "$role" ] || { warn "no role selected"; return 1; }
+    has_role "$role" || { warn "unknown role: $role (have: $(roles | xargs))"; return 1; }
+    sock="/run/khaymali/$role.sock"
+  fi
+  header "Telegram Bot"
+  echo "  1) Get a token from @BotFather on Telegram (send /newbot)"
+  echo "  2) Get YOUR user id from @userinfobot on Telegram (send /start)"
+  echo "     (use your own user id, not a group id: commands are checked against the sender)"
+  echo
+  tok=$(ask "Bot token" "")
+  [ -n "$tok" ] || { warn "token required"; return 1; }
+  [[ "$tok" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] || { warn "token format looks wrong (expected 123456:ABC-DEF...)"; return 1; }
+  admin=$(ask "Admin user id(s), comma-separated" "")
+  [ -n "$admin" ] || { warn "admin id required"; return 1; }
+  [[ "$admin" =~ ^-?[0-9]+(,-?[0-9]+)*$ ]] || { warn "admin ids must be numbers separated by commas"; return 1; }
+
+  unit="$UNIT/khaymali-tgbot.service"
+  mkdir -p "$ETC"
+  umask 077
+  cat >"$ETC/tgbot.env" <<ENVEOF
+KHAYMALI_TGBOT_TOKEN=$tok
+KHAYMALI_TGBOT_ADMIN=$admin
+ENVEOF
+  cat >"$unit" <<UNITEOF
+[Unit]
+Description=Khaymali Telegram bot (managed by khaymali-manager)
+After=network-online.target ${role:+khaymali-$role.service}
+Wants=network-online.target
+${role:+BindsTo=khaymali-$role.service}
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=$ETC/tgbot.env
+ExecStart=$BIN tgbot --token \${KHAYMALI_TGBOT_TOKEN} --admin \${KHAYMALI_TGBOT_ADMIN} --control $sock
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
+UNITEOF
+  systemctl daemon-reload
+  systemctl enable --now khaymali-tgbot
+  sleep 2
+  if systemctl is-active --quiet khaymali-tgbot; then
+    ok "Telegram bot connected (service: khaymali-tgbot, restarts on reboot)"
+    echo "  Open Telegram and send /help to your bot to confirm."
+  else
+    err "khaymali-tgbot is not running. See: journalctl -u khaymali-tgbot -n 30"
+    return 1
+  fi
+}
 
 menu_optimize(){ while true; do header "Optimize"
   item 1 "Kernel tuning / BBR" "fq, bbr, big buffers, port range"
@@ -529,11 +593,14 @@ menu_tunnel_suite(){ while true; do header "Khaymali Tunneling Suite"
        case "${m:-status}" in status) "$BIN" dial status || true;;
          auto|gre|public) "$BIN" dial set "$m" || true;; *) warn "invalid mode";; esac;;
     3) read -rp "  [serve|run]: " pm
-       if [ "$pm" = serve ]; then read -rp "  public IPv4: " ip; "$BIN" pathtest serve --host "$ip"
+       if [ "$pm" = serve ]; then read -rp "  public IPv4: " ip
+         if valid_ipv4 "$ip"; then "$BIN" pathtest serve --host "$ip"; else warn "not a valid IPv4: $ip"; fi
        elif [ "$pm" = run ]; then read -rp "  pt1_ code: " code; "$BIN" pathtest run "$code"
        else warn "enter serve or run"; fi;;
     4) read -rp "  GRE iface [gre-tunnel]: " ifc; read -rp "  local inner IP: " li; read -rp "  peer inner IP: " pi; read -rp "  peer public IP: " pp
-       "$BIN" revpath check --iface "${ifc:-gre-tunnel}" --local-inner "$li" --peer-inner "$pi" --peer-pub "$pp" || true;;
+       if valid_ipv4 "$li" && valid_ipv4 "$pi" && valid_ipv4 "$pp"; then
+         "$BIN" revpath check --iface "${ifc:-gre-tunnel}" --local-inner "$li" --peer-inner "$pi" --peer-pub "$pp" || true
+       else warn "local inner, peer inner and peer public must all be valid IPv4"; fi;;
     5) "$BIN" ops doctor; read -rp "  Apply BBR/FQ kernel tuning now? [y/N]: " yn
        [ "$(lc "$yn")" = y ] && "$BIN" ops tune --apply;;
     6) "$BIN" carrier pair;;
@@ -544,7 +611,7 @@ menu_tunnel_suite(){ while true; do header "Khaymali Tunneling Suite"
     10) read -rp "  Target exit URI or 'auto': " tgt
         [ -n "$tgt" ] && "$BIN" carrier swap "$tgt" || true;;
     11) read -rp "  Peer hub IP for hub-fwd NAT rules: " ph
-        [ -n "$ph" ] && "$BIN" mesh hub-fwd --port 443 --proto both --peer-hub "$ph";;
+        if valid_ipv4 "$ph"; then "$BIN" mesh hub-fwd --port 443 --proto both --peer-hub "$ph"; else warn "peer hub must be a valid IPv4"; fi;;
     12) "$BIN" harsh-nlp status 2>/dev/null || "$BIN" harsh-nlp eval --mode shadow
         read -rp "  Switch live mode [shadow|active|skip]: " nm
         case "$nm" in shadow|active) "$BIN" harsh-nlp mode "$nm" || true;; esac;;

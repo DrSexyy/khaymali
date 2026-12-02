@@ -566,7 +566,7 @@ impl Adapt {
         }
         g.tuning = compute_tuning(&cfg, &g);
         let a = Arc::new(Adapt { cfg, inner: Mutex::new(g) });
-        a.publish(&a.inner.lock().unwrap());
+        a.publish(&a.inner.lock().unwrap_or_else(|e| e.into_inner()));
         a
     }
 
@@ -575,19 +575,19 @@ impl Adapt {
     }
 
     pub fn tuning(&self) -> Tuning {
-        self.inner.lock().unwrap().tuning
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).tuning
     }
 
     pub fn condition(&self) -> Condition {
-        self.inner.lock().unwrap().cond
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).cond
     }
 
     pub fn learned(&self) -> Learned {
-        self.inner.lock().unwrap().learned
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).learned
     }
 
     pub fn bottlenecks(&self) -> u8 {
-        self.inner.lock().unwrap().mask
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).mask
     }
 
     pub fn record(&self, ev: Event) {
@@ -598,7 +598,7 @@ impl Adapt {
         if !self.cfg.enabled {
             return;
         }
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let sec = now.saturating_duration_since(g.t0).as_secs();
         match ev {
             Event::AcquireDead { age } | Event::LinkDied { age } => g.push_age(now, age),
@@ -630,7 +630,7 @@ impl Adapt {
     /// Backoff to sleep after a failed dial. Exponential inside the condition's bounds, but dense
     /// (1 s) around the *predicted end* of an outage when a repeatable outage length is known.
     pub fn next_backoff(&self, cur: Duration, now: Instant) -> Duration {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let t = g.tuning;
         let mut next = (cur * 2).clamp(t.backoff_min, t.backoff_max);
         if g.cond == Condition::Blackout {
@@ -649,7 +649,7 @@ impl Adapt {
 
     /// Seconds until the next outage is expected (only if a periodic pattern is known).
     pub fn predicted_next_outage_in(&self, now: Instant) -> Option<u64> {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let period = g.learned.outage_period_s? as f64;
         let last = g.episodes.back()?.0;
         let since = now.saturating_duration_since(last).as_secs_f64();
@@ -667,7 +667,7 @@ impl Adapt {
         if !self.cfg.enabled {
             return logs;
         }
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now_sec = now.saturating_duration_since(g.t0).as_secs();
         let w = g.window(now_sec);
         let rw = g.window_n(now_sec, RECENT_SECS);
@@ -880,7 +880,7 @@ impl Adapt {
     /// If learned patterns changed, returns `(path, text)` to persist (IO is done by the caller,
     /// outside the lock).
     pub fn take_dirty_state(&self) -> Option<(String, String)> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !g.dirty {
             return None;
         }
@@ -890,7 +890,7 @@ impl Adapt {
     }
 
     pub fn status_json(&self) -> String {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let t = g.tuning;
         let opt = |v: Option<u32>| v.map_or("null".to_string(), |x| x.to_string());
         format!(
@@ -1015,9 +1015,7 @@ fn load_state(path: &str) -> Option<Learned> {
 }
 
 pub fn write_state_atomic(path: &str, text: &str) -> std::io::Result<()> {
-    let tmp = format!("{path}.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    crate::util::write_atomic(path, text.as_bytes(), 0o644)
 }
 
 /// Background ticker: runs the control step, logs transitions and persists learned patterns.

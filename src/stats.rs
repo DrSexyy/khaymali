@@ -12,6 +12,23 @@ use tokio::sync::Semaphore;
 const MAX_METRICS_CONNS: usize = 32;
 pub const MAX_ERR_LOGS_PER_SEC: u32 = 10;
 
+static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Records process start for `khaymali_uptime_seconds`. Idempotent; call once early in `main`.
+pub fn init_process_start() {
+    let _ = PROCESS_START.set(std::time::Instant::now());
+}
+
+pub fn uptime_secs() -> u64 {
+    PROCESS_START.get().map(|t| t.elapsed().as_secs()).unwrap_or(0)
+}
+
+/// Window telemetry written by `netwatch` (0/1 = tunnel down/up).
+pub static TUNNEL_UP: AtomicI64 = AtomicI64::new(0);
+pub static NETWATCH_OUTAGES: AtomicU64 = AtomicU64::new(0);
+pub static NETWATCH_WAKES: AtomicU64 = AtomicU64::new(0);
+pub static LAST_OUTAGE_SECS: AtomicU64 = AtomicU64::new(0);
+pub static LAST_RESUME_MS: AtomicU64 = AtomicU64::new(0);
 pub static LINKS_READY: AtomicI64 = AtomicI64::new(0);
 pub static STREAMS_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static STREAMS_ACTIVE: AtomicI64 = AtomicI64::new(0);
@@ -144,7 +161,17 @@ pub fn log_err_rl(msg: &str) {
 
 pub fn render(exits: Option<&Exits>) -> String {
     let mut s = String::new();
-    let mut line = |name: &str, v: i64| s.push_str(&format!("khaymali_{name} {v}\n"));
+    // `# TYPE` metadata lets Prometheus/Grafana apply rate() to counters correctly (`*_total`).
+    let mut line = |name: &str, v: i64| {
+        let kind = if name.ends_with("_total") { "counter" } else { "gauge" };
+        s.push_str(&format!("# TYPE khaymali_{name} {kind}\nkhaymali_{name} {v}\n"));
+    };
+    line("uptime_seconds", uptime_secs() as i64);
+    line("tunnel_up", TUNNEL_UP.load(Relaxed));
+    line("netwatch_outages_total", NETWATCH_OUTAGES.load(Relaxed) as i64);
+    line("netwatch_wakes_total", NETWATCH_WAKES.load(Relaxed) as i64);
+    line("last_outage_seconds", LAST_OUTAGE_SECS.load(Relaxed) as i64);
+    line("last_resume_ms", LAST_RESUME_MS.load(Relaxed) as i64);
     line("links_ready", LINKS_READY.load(Relaxed));
     line("streams_total", STREAMS_TOTAL.load(Relaxed) as i64);
     line("streams_active", STREAMS_ACTIVE.load(Relaxed));
@@ -233,6 +260,10 @@ pub fn render(exits: Option<&Exits>) -> String {
         line("decoy_up", decoy_up);
         line("decoy_rtt_ms", DECOY_RTT_MS.load(Relaxed) as i64);
     }
+    s.push_str(&format!(
+        "# TYPE khaymali_build_info gauge\nkhaymali_build_info{{version=\"{}\"}} 1\n",
+        env!("CARGO_PKG_VERSION")
+    ));
     if let Some(e) = exits {
         for x in e.snapshot() {
             s.push_str(&format!(
@@ -252,9 +283,12 @@ pub async fn serve(addr: String, exits: Option<Arc<Exits>>) {
     eprintln!("[metrics] http://{addr}/metrics");
     let sem = Arc::new(Semaphore::new(MAX_METRICS_CONNS));
     loop {
-        let Ok((mut c, _)) = l.accept().await else {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            continue;
+        let mut c = match l.accept().await {
+            Ok((c, _)) => c,
+            Err(e) => {
+                crate::util::accept_error_pause(&e).await;
+                continue;
+            }
         };
         let Ok(permit) = sem.clone().try_acquire_owned() else {
             drop(c);
@@ -264,10 +298,32 @@ pub async fn serve(addr: String, exits: Option<Arc<Exits>>) {
         tokio::spawn(async move {
             let _permit = permit;
             let mut buf = [0u8; 512];
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), c.read(&mut buf)).await;
-            let body = render(exits.as_deref());
+            let n = match tokio::time::timeout(std::time::Duration::from_secs(2), c.read(&mut buf)).await {
+                Ok(Ok(n)) => n,
+                _ => 0,
+            };
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req.split_whitespace().nth(1).unwrap_or("/");
+            // `/healthz` = process + event loop alive. `/readyz` = able to carry traffic (an entry
+            // needs at least one live exit; exit/bridge roles have no upstream to wait for).
+            // Every other path keeps returning metrics, exactly as before.
+            let (status, ctype, body) = match path {
+                "/healthz" | "/livez" => ("200 OK", "text/plain; charset=utf-8", "ok\n".to_string()),
+                "/readyz" => {
+                    let ready = match exits.as_deref() {
+                        Some(e) => e.snapshot().iter().any(|x| x.up),
+                        None => true,
+                    };
+                    if ready {
+                        ("200 OK", "text/plain; charset=utf-8", "ready\n".to_string())
+                    } else {
+                        ("503 Service Unavailable", "text/plain; charset=utf-8", "no live exit\n".to_string())
+                    }
+                }
+                _ => ("200 OK", "text/plain; version=0.0.4", render(exits.as_deref())),
+            };
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
@@ -277,5 +333,22 @@ pub async fn serve(addr: String, exits: Option<Arc<Exits>>) {
             )
             .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod metrics_format_tests {
+    use super::*;
+
+    #[test]
+    fn scalar_metrics_carry_prometheus_types() {
+        init_process_start();
+        let out = render(None);
+        assert!(out.contains("# TYPE khaymali_streams_total counter\nkhaymali_streams_total "));
+        assert!(out.contains("# TYPE khaymali_streams_active gauge\nkhaymali_streams_active "));
+        assert!(out.contains("khaymali_uptime_seconds "));
+        assert!(out.contains("khaymali_build_info{version=\""));
+        // every non-comment line must still start with the metric name (script compatibility)
+        assert!(out.lines().all(|l| l.starts_with("khaymali_") || l.starts_with("# TYPE ")));
     }
 }

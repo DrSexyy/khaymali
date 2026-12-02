@@ -53,6 +53,15 @@ impl SshCarrierSpec {
         };
 
         let (host, ssh_port) = parse_host_port_v4_v6(host_port, 22)?;
+        // The destination goes to `ssh` as `user@host`. A user such as `-oProxyCommand=...` would be
+        // parsed by ssh as an option (command execution from a crafted link/bundle), so both parts
+        // are restricted to plain hostname/user characters and may not start with '-'.
+        if !is_safe_ssh_user(&user) {
+            bail!("invalid ssh user in ssh:// URI (allowed: letters, digits, . _ -, not starting with '-')");
+        }
+        if !is_safe_ssh_host(&host) {
+            bail!("invalid ssh host in ssh:// URI (allowed: letters, digits, . - :, not starting with '-')");
+        }
         let remote_target_port = match remote_port_str {
             Some(p) if !p.is_empty() => p
                 .parse::<u16>()
@@ -137,6 +146,7 @@ impl SshCarrierSpec {
             self.ssh_port.to_string(),
             "-L".into(),
             format!("127.0.0.1:{local_port}:127.0.0.1:{}", self.remote_target_port),
+            "--".into(),
             format!("{}@{}", self.user, self.host.trim_matches(['[', ']'])),
             "while sleep 3600; do :; done".into(),
         ]);
@@ -160,11 +170,26 @@ impl SshCarrierSpec {
             self.ssh_port.to_string(),
             "-R".into(),
             format!("127.0.0.1:{remote_bind_port}:127.0.0.1:{local_target_port}"),
+            "--".into(),
             format!("{}@{}", self.user, self.host.trim_matches(['[', ']'])),
             "while sleep 3600; do :; done".into(),
         ]);
         args
     }
+}
+
+pub(crate) fn is_safe_ssh_user(u: &str) -> bool {
+    !u.is_empty()
+        && u.len() <= 64
+        && !u.starts_with('-')
+        && u.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+pub(crate) fn is_safe_ssh_host(h: &str) -> bool {
+    !h.is_empty()
+        && h.len() <= 255
+        && !h.starts_with('-')
+        && h.chars().all(|c| c.is_ascii_alphanumeric() || ".-:".contains(c))
 }
 
 fn parse_host_port_v4_v6(s: &str, default_port: u16) -> Result<(String, u16)> {
@@ -203,7 +228,7 @@ fn pick_ephemeral_loopback_port() -> Result<u16> {
 }
 
 fn ensure_ssh_leg(uri: &str, spec: &SshCarrierSpec) -> Result<u16> {
-    let mut map = ssh_pool().lock().unwrap();
+    let mut map = ssh_pool().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = map.get_mut(uri) {
         if let Ok(None) = existing.child.try_wait() {
             return Ok(existing.local_port);
@@ -267,7 +292,7 @@ pub fn check_bagher_port_conflicts(links: &[(u32, Vec<u16>)]) -> Result<()> {
 }
 
 pub fn active_ssh_summary() -> Vec<(String, u16, u64)> {
-    let mut map = ssh_pool().lock().unwrap();
+    let mut map = ssh_pool().lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
     map.retain(|k, v| {
         let alive = matches!(v.child.try_wait(), Ok(None));
@@ -305,6 +330,25 @@ mod tests {
         let args = s.build_ssh_args(18443);
         assert!(!args.contains(&"-N".to_string()));
         assert!(args.iter().any(|a| a.contains("sleep")));
+    }
+
+    #[test]
+    fn option_injection_via_user_or_host_is_rejected() {
+        assert!(SshCarrierSpec::parse("ssh://-oProxyCommand=touch$IFS/tmp/x@203.0.113.5/443").is_err());
+        assert!(SshCarrierSpec::parse("ssh://-oProxyCommand=x@host").is_err());
+        assert!(SshCarrierSpec::parse("ssh://root@-oProxyCommand=x/443").is_err());
+        assert!(SshCarrierSpec::parse("ssh://root@host name/443").is_err());
+        assert!(SshCarrierSpec::parse("ssh://ro ot@host/443").is_err());
+        assert!(SshCarrierSpec::parse("ssh://deploy-1.x@exit-1.example.com:2222/443").is_ok());
+    }
+
+    #[test]
+    fn destination_follows_double_dash() {
+        let s = SshCarrierSpec::parse("ssh://root@198.51.100.1/443").unwrap();
+        for args in [s.build_ssh_args(18443), s.build_reverse_ssh_args(9000, 8000)] {
+            let i = args.iter().position(|a| a == "--").expect("-- present");
+            assert_eq!(args[i + 1], "root@198.51.100.1");
+        }
     }
 
     #[test]

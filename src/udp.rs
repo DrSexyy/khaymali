@@ -108,7 +108,7 @@ pub async fn entry_relay(sock: UdpSocket, link: Link, mut control: TcpStream, cl
                 if src.ip() != client_ip || n < 4 || buf[2] != 0 {
                     continue;
                 }
-                *client.lock().unwrap() = Some(src);
+                *client.lock().unwrap_or_else(|e| e.into_inner()) = Some(src);
                 let msg = &buf[3..n];
                 if addr_len(msg).is_none() || msg.len() > CHUNK {
                     continue;
@@ -131,7 +131,7 @@ pub async fn entry_relay(sock: UdpSocket, link: Link, mut control: TcpStream, cl
                 if n == 0 {
                     return Ok::<(), anyhow::Error>(());
                 }
-                let dst = *client.lock().unwrap();
+                let dst = *client.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(dst) = dst {
                     out.clear();
                     out.extend_from_slice(&[0, 0, 0]);

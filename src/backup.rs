@@ -86,8 +86,17 @@ fn tar_create(sources: &[String]) -> Result<Vec<u8>> {
         cmd.arg(s.trim_start_matches('/'));
     }
     let out = cmd.output().context("running tar")?;
-    if !out.status.success() && out.stdout.is_empty() {
-        bail!("tar failed: {}", String::from_utf8_lossy(&out.stderr));
+    // Never seal a partial archive: any non-zero exit is a hard failure even if
+    // tar wrote some bytes to stdout before dying.
+    if !out.status.success() {
+        bail!(
+            "tar failed ({}): {}",
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    if out.stdout.is_empty() {
+        bail!("tar produced an empty archive");
     }
     Ok(out.stdout)
 }
@@ -117,9 +126,14 @@ pub fn verify_archive(tgz: &[u8]) -> Result<Vec<String>> {
         if kind == 'l' || kind == 'h' {
             bail!("archive contains a link ({line}); refusing to restore");
         }
-        // verbose listing: perms owner size date time name
-        let name = line.split_whitespace().skip(5).collect::<Vec<_>>().join(" ");
-        let name = name.as_str();
+        // Prefer the last whitespace-separated field as the member name. GNU
+        // `tar -tzvf` puts size/date before the name; BSD/BusyBox may insert an
+        // extra links column. Taking the tail avoids column-count skew that
+        // used to hide `../` paths under a mis-parsed date prefix.
+        let name = line.split_whitespace().last().unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
         if !safe_member(name) {
             bail!("archive contains an unsafe path '{name}'; refusing to restore");
         }
@@ -141,14 +155,8 @@ pub fn run(dir: &str, pass: &str, sources: &[String], keep: usize, rounds: u32) 
     let tgz = tar_create(sources)?;
     let blob = seal(pass, &tgz, rounds);
     let path = format!("{}/{}", dir.trim_end_matches('/'), file_name(now_unix()));
-    let tmp = format!("{path}.part");
-    std::fs::write(&tmp, &blob)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, &path)?;
+    // 0600 from the first byte, fsync'd, then renamed into place (no half-written backups).
+    crate::util::write_atomic(&path, &blob, 0o600)?;
     rotate(dir, keep)?;
     Ok(path)
 }

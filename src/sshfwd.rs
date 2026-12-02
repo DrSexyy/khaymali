@@ -52,6 +52,18 @@ impl SshFwdConfig {
         if self.remote_host.trim().is_empty() {
             bail!("sshfwd remote_host is required");
         }
+        // These values are pasted into the systemd `ExecStart=` line unquoted: a space would add ssh
+        // options and a newline would add whole systemd directives (run as root).
+        if !crate::ssh_carrier::is_safe_ssh_host(self.remote_host.trim_matches(['[', ']'])) {
+            bail!("sshfwd remote_host contains unsafe characters");
+        }
+        if !crate::ssh_carrier::is_safe_ssh_user(&self.ssh_user) {
+            bail!("sshfwd ssh_user contains unsafe characters");
+        }
+        let kp = &self.key_path;
+        if kp.is_empty() || kp.starts_with('-') || kp.chars().any(|c| c.is_whitespace() || c.is_control() || "\"'\\;$%".contains(c)) {
+            bail!("sshfwd key_path contains unsafe characters (no spaces, quotes, ; $ % or backslash)");
+        }
         if self.ssh_port == 0 {
             bail!("sshfwd ssh_port must be > 0");
         }
@@ -235,6 +247,31 @@ pub fn apply_sshfwd(cfg: &SshFwdConfig, unit_dir: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unit_rejects_injection_via_config_values() {
+        let base = SshFwdConfig {
+            enabled: true,
+            mode: "direct".into(),
+            remote_host: "198.51.100.10".into(),
+            ssh_port: 22,
+            ssh_user: "tunnel".into(),
+            key_path: "/etc/khaymali/id_ed25519".into(),
+            frp_port: 7000,
+            ports: vec![443],
+            compression: false,
+        };
+        assert!(base.render_service_unit().is_ok());
+        let mut c = base.clone();
+        c.remote_host = "h\nExecStartPre=/bin/sh".into();
+        assert!(c.render_service_unit().is_err());
+        let mut c = base.clone();
+        c.ssh_user = "-oProxyCommand=x".into();
+        assert!(c.render_service_unit().is_err());
+        let mut c = base.clone();
+        c.key_path = "/k -oProxyCommand=x".into();
+        assert!(c.render_service_unit().is_err());
+    }
 
     #[test]
     fn sshfwd_unit_and_restricted_key_lock() {

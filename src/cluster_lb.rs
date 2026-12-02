@@ -153,7 +153,7 @@ impl LbPoolRuntime {
     }
 
     pub fn update_member_health(&self, link_id: u32, healthy: bool, latency_ms: f64) {
-        let mut g = self.targets.lock().unwrap();
+        let mut g = self.targets.lock().unwrap_or_else(|e| e.into_inner());
         for t in g.iter_mut() {
             if t.link_id == link_id {
                 t.healthy = healthy;
@@ -169,7 +169,7 @@ impl LbPoolRuntime {
     }
 
     pub fn inc_conns(&self, link_id: u32, delta: i64) {
-        let mut g = self.targets.lock().unwrap();
+        let mut g = self.targets.lock().unwrap_or_else(|e| e.into_inner());
         for t in g.iter_mut() {
             if t.link_id == link_id {
                 if delta >= 0 {
@@ -183,7 +183,7 @@ impl LbPoolRuntime {
 
     /// Selects the next target backend according to `self.mode`.
     pub fn pick(&self, client_ip: Option<IpAddr>) -> Option<LbTarget> {
-        let g = self.targets.lock().unwrap();
+        let g = self.targets.lock().unwrap_or_else(|e| e.into_inner());
         let healthy: Vec<&LbTarget> = g.iter().filter(|t| t.healthy).collect();
         if healthy.is_empty() {
             return None;
@@ -207,7 +207,7 @@ impl LbPoolRuntime {
             }
             LbMode::Sticky => {
                 let key = client_ip.map(|ip| ip.to_string()).unwrap_or_default();
-                let mut sm = self.sticky_map.lock().unwrap();
+                let mut sm = self.sticky_map.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(&idx) = sm.get(&key) {
                     if let Some(t) = healthy.get(idx) {
                         return Some((*t).clone());
@@ -229,7 +229,7 @@ impl LbPoolRuntime {
                         la.partial_cmp(&lb).unwrap_or(std::cmp::Ordering::Equal)
                     })
                     .unwrap();
-                let mut lw = self.latency_winner.lock().unwrap();
+                let mut lw = self.latency_winner.lock().unwrap_or_else(|e| e.into_inner());
                 match lw.0 {
                     Some(cur_id) if healthy.iter().any(|t| t.link_id == cur_id) => {
                         if cur_id == best.link_id {
@@ -272,12 +272,10 @@ impl LbPoolRuntime {
     pub async fn serve_tcp(self: Arc<Self>, listener: TcpListener) -> Result<()> {
         let active = Arc::new(AtomicUsize::new(0));
         loop {
-            // Transient accept error must not silently kill the LB listener.
             let (mut client, peer) = match listener.accept().await {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("[cluster-lb] accept: {e}");
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    crate::util::accept_error_pause(&e).await;
                     continue;
                 }
             };
@@ -493,6 +491,11 @@ pub fn render_lb_nft_rules(port: u16, proto: &str, backends: &[SocketAddr]) -> R
     if !lb_proto_ok(proto) || backends.is_empty() {
         bail!("invalid LB nft rule parameters");
     }
+    // The rules use `dnat ip to`, which only accepts IPv4 targets; an IPv6 backend would make
+    // `nft -f` reject the whole file, so refuse it up front with a clear message.
+    if let Some(b) = backends.iter().find(|b| !b.is_ipv4()) {
+        bail!("LB nft rules support IPv4 backends only (got {b})");
+    }
     let l4 = match proto {
         "tcp" => "tcp",
         "udp" => "udp",
@@ -526,6 +529,14 @@ pub fn render_lb_nft_rules(port: u16, proto: &str, backends: &[SocketAddr]) -> R
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn nft_rules_reject_ipv6_backends() {
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let v4: SocketAddr = "198.51.100.1:443".parse().unwrap();
+        assert!(render_lb_nft_rules(443, "tcp", &[v6]).is_err());
+        assert!(render_lb_nft_rules(443, "tcp", &[v4]).is_ok());
+    }
 
     #[test]
     fn lb_modes_bind_rewrite_sync_seal_and_dns_rotate() {

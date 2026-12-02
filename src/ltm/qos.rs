@@ -28,6 +28,21 @@ fn run_ok(args: &[&str]) -> bool {
     sysrun::run(&cmd(args)).ok
 }
 
+/// Linux interface name as accepted for `tc`: 1-15 chars of letters, digits, `_ . -`, not starting
+/// with `-` (which `tc` would read as an option).
+pub fn valid_dev(dev: &str) -> bool {
+    let n = dev.len();
+    n >= 1 && n <= 15 && !dev.starts_with('-') && dev.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+}
+
+/// tc rate such as `50mbit`, `800kbit`, `1gbit`, `2.5mbit`: starts with a digit, letters/digits/dot only.
+pub fn valid_rate(r: &str) -> bool {
+    !r.is_empty()
+        && r.len() <= 16
+        && r.chars().next().map_or(false, |c| c.is_ascii_digit())
+        && r.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+}
+
 /// Host-wide kernel tuning suitable for tunnels (BBR + fq + large buffers).
 pub fn apply_host_perf() -> Result<usize> {
     let n = PerfConfig::default().apply("/etc/sysctl.d/99-khaymali.conf")?;
@@ -37,6 +52,9 @@ pub fn apply_host_perf() -> Result<usize> {
 
 /// Replace root qdisc on `dev` with fq_codel (good default for tunnel ifaces).
 pub fn apply_fq_codel(dev: &str) -> Result<()> {
+    if !valid_dev(dev) {
+        bail!("invalid interface name '{dev}'");
+    }
     let _ = run_ok(&["tc", "qdisc", "del", "dev", dev, "root"]);
     run(&[
         "tc", "qdisc", "add", "dev", dev, "root", "handle", "1:", "fq_codel",
@@ -50,6 +68,14 @@ pub fn apply_fq_codel(dev: &str) -> Result<()> {
 /// CAKE on the tunnel iface — excellent one-qdisc latency under load.
 /// `bandwidth` e.g. "100mbit" or empty for unlimited / intrinsic.
 pub fn apply_cake(dev: &str, bandwidth: Option<&str>) -> Result<()> {
+    if !valid_dev(dev) {
+        bail!("invalid interface name '{dev}'");
+    }
+    if let Some(bw) = bandwidth {
+        if !bw.is_empty() && bw != "0" && !valid_rate(bw) {
+            bail!("invalid bandwidth '{bw}' (examples: 100mbit, 800kbit, 1gbit)");
+        }
+    }
     let _ = run_ok(&["tc", "qdisc", "del", "dev", dev, "root"]);
     let mut args = vec![
         "tc", "qdisc", "add", "dev", dev, "root", "cake",
@@ -74,6 +100,12 @@ pub fn apply_cake(dev: &str, bandwidth: Option<&str>) -> Result<()> {
 /// HTB rate-limit with two classes: interactive (high prio) + bulk.
 /// `rate` is the total uplink budget, e.g. "50mbit".
 pub fn apply_htb_limit(dev: &str, rate: &str) -> Result<()> {
+    if !valid_dev(dev) {
+        bail!("invalid interface name '{dev}'");
+    }
+    if !valid_rate(rate) {
+        bail!("invalid rate '{rate}' (examples: 50mbit, 800kbit, 1gbit)");
+    }
     let _ = run_ok(&["tc", "qdisc", "del", "dev", dev, "root"]);
     // root HTB
     run(&["tc", "qdisc", "add", "dev", dev, "root", "handle", "1:", "htb", "default", "20"])?;
@@ -171,4 +203,17 @@ pub fn apply_profile(dev: &str, profile: QosProfile, rate: Option<&str>) -> Resu
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{valid_dev, valid_rate};
+
+    #[test]
+    fn dev_and_rate_validation() {
+        assert!(valid_dev("gre_0") && valid_dev("kmlight0") && valid_dev("wg-1.x"));
+        assert!(!valid_dev("") && !valid_dev("-oops") && !valid_dev("a b") && !valid_dev("sixteen_chars_xx"));
+        assert!(valid_rate("50mbit") && valid_rate("2.5mbit") && valid_rate("1gbit"));
+        assert!(!valid_rate("") && !valid_rate("-1mbit") && !valid_rate("fast") && !valid_rate("10 mbit"));
+    }
 }

@@ -80,6 +80,19 @@ fn cmd(args: &[&str]) -> Vec<String> {
     args.iter().map(|s| s.to_string()).collect()
 }
 
+/// Raises a sysctl to `target` only if it is currently lower. Before, bring_up always wrote the
+/// 16 MiB values, which could LOWER a larger value set earlier by `ops tune`.
+fn raise_sysctl(key: &str, target: u64) {
+    let path = format!("/proc/sys/{}", key.replace('.', "/"));
+    let cur = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if cur < target {
+        let _ = sysrun::run(&cmd(&["sysctl", "-w", &format!("{key}={target}")]));
+    }
+}
+
 pub fn bring_up(cfg: &KmLightConfig, dev: &str) -> Result<()> {
     let _ = sysrun::run(&cmd(&["ip", "addr", "flush", "dev", dev]));
     let out = sysrun::run(&cmd(&[
@@ -103,9 +116,9 @@ pub fn bring_up(cfg: &KmLightConfig, dev: &str) -> Result<()> {
     let _ = sysrun::run(&cmd(&["sysctl", "-w", "net.ipv4.ip_forward=1"]));
     let _ = sysrun::run(&cmd(&["sysctl", "-w", &format!("net.ipv4.conf.{dev}.rp_filter=0")]));
     // Raise host UDP buffer caps so the 16MiB SO_*BUF requests can stick.
-    let _ = sysrun::run(&cmd(&["sysctl", "-w", "net.core.rmem_max=16777216"]));
-    let _ = sysrun::run(&cmd(&["sysctl", "-w", "net.core.wmem_max=16777216"]));
-    let _ = sysrun::run(&cmd(&["sysctl", "-w", "net.core.rmem_default=1048576"]));
-    let _ = sysrun::run(&cmd(&["sysctl", "-w", "net.core.wmem_default=1048576"]));
+    raise_sysctl("net.core.rmem_max", 16_777_216);
+    raise_sysctl("net.core.wmem_max", 16_777_216);
+    raise_sysctl("net.core.rmem_default", 1_048_576);
+    raise_sysctl("net.core.wmem_default", 1_048_576);
     Ok(())
 }

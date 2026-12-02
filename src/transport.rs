@@ -381,6 +381,11 @@ pub fn seal_bound_frame_into(
 }
 
 pub fn seal_bound_frame(keys: &DirectionKeys, seq: u64, payload: &[u8]) -> Result<Vec<u8>> {
+    // Length check BEFORE allocating: a huge caller-supplied payload must not trigger a
+    // huge allocation only to be rejected afterwards.
+    if payload.len() > MAX_BOUND_FRAME {
+        bail!("bound frame payload exceeds MAX_BOUND_FRAME ({})", payload.len());
+    }
     let mut out = Vec::with_capacity(2 + BOUND_TAG_LEN + payload.len());
     seal_bound_frame_into(keys, seq, payload, &mut out)?;
     Ok(out)
@@ -413,6 +418,13 @@ pub fn verify_bound_body<'a>(
     }
     Ok(payload)
 }
+
+/// Idle timeout for a bound stream: a peer that stops sending frames (stalled / blackholed
+/// TCP, or an on-path attacker holding a forged header open) must not pin a Bridge worker +
+/// Exit connection forever. Entry pool links are pinged every ~20 s, so 180 s of complete
+/// silence means the path is dead. Per-read timeout (not total) so long-lived busy streams
+/// are unaffected.
+pub const BOUND_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Wrap any `BoxRw` with secret-bound directional HMAC framing using fixed reusable buffers.
 pub fn wrap_bound_stream(inner: BoxRw, tx_keys: DirectionKeys, rx_keys: DirectionKeys) -> BoxRw {
@@ -448,17 +460,39 @@ pub fn wrap_bound_stream(inner: BoxRw, tx_keys: DirectionKeys, rx_keys: Directio
         let mut seq: u64 = 0;
         let mut masked_hdr = [0u8; 2];
         loop {
-            if net_r.read_exact(&mut masked_hdr).await.is_err() {
-                break;
+            // Idle timeout on EVERY read: a header claiming 16 KiB followed by silence
+            // (or no frame at all) closes the stream instead of blocking forever.
+            match timeout(BOUND_IDLE_TIMEOUT, net_r.read_exact(&mut masked_hdr)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    crate::stats::BOUND_IDLE_TIMEOUTS
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    crate::stats::log_err_rl("[bound] idle timeout, closing stalled stream");
+                    break;
+                }
             }
             let Ok(payload_len) = unmask_bound_len(&rx_keys, seq, masked_hdr) else {
+                crate::stats::BOUND_MAC_FAILURES
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::stats::log_err_rl("[bound] bad masked length, closing stream");
                 break;
             };
             let need = BOUND_TAG_LEN + payload_len;
-            if net_r.read_exact(&mut body_buf[..need]).await.is_err() {
-                break;
+            match timeout(BOUND_IDLE_TIMEOUT, net_r.read_exact(&mut body_buf[..need])).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    crate::stats::BOUND_IDLE_TIMEOUTS
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    crate::stats::log_err_rl("[bound] idle timeout mid-frame, closing stream");
+                    break;
+                }
             }
             let Ok(plain) = verify_bound_body(&rx_keys, seq, payload_len, &body_buf[..need]) else {
+                crate::stats::BOUND_MAC_FAILURES
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::stats::log_err_rl("[bound] MAC mismatch (injection/corruption), closing stream");
                 break;
             };
             if app_w.write_all(plain).await.is_err() {

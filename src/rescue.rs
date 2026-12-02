@@ -80,7 +80,10 @@ pub async fn serve_egress_bridge(
         "[egress-bridge] loopback SOCKS5 on {bind_addr} -> {upstream_socks} (Telegram + Cloudflare)"
     );
     loop {
-        let Ok((cli, _)) = listener.accept().await else { continue };
+        let Ok((cli, _)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
+        };
         let up = upstream_socks.clone();
         let extra = extra_allowed.clone();
         tokio::spawn(async move {

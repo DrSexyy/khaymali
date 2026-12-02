@@ -272,7 +272,15 @@ impl LbPoolRuntime {
     pub async fn serve_tcp(self: Arc<Self>, listener: TcpListener) -> Result<()> {
         let active = Arc::new(AtomicUsize::new(0));
         loop {
-            let (mut client, peer) = listener.accept().await?;
+            // Transient accept error must not silently kill the LB listener.
+            let (mut client, peer) = match listener.accept().await {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("[cluster-lb] accept: {e}");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+            };
             let pool = self.clone();
             let act = active.clone();
             tokio::spawn(async move {

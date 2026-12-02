@@ -44,6 +44,8 @@ pub struct ExitCfg {
     pub allow_private: bool,
     pub camo: Option<CamoCfg>,
     pub control: Option<String>,
+    /// Optional HTTP resource panel (`--panel ADDR`).
+    pub panel: Option<String>,
     pub tun: Option<String>,
     pub tun_cidr: Option<String>,
     pub reverse_entry: Option<String>,
@@ -121,6 +123,9 @@ pub async fn run(cfg: ExitCfg) -> Result<()> {
     let ctl = ControlState::with_runtime("exit", transport_name, None, None, None, cfg.allowed.clone());
     if let Some(sock) = cfg.control.clone() {
         tokio::spawn(control::serve(sock, ctl.clone()));
+    }
+    if let Some(p) = cfg.panel.clone() {
+        tokio::spawn(crate::panel::serve(p, "exit", Some(ctl.clone())));
     }
 
     let cfg = Arc::new(cfg);
@@ -228,7 +233,12 @@ pub async fn run(cfg: ExitCfg) -> Result<()> {
                 tokio::select! {
                     _ = ctl_k.drain_notify.notified() => break,
                     res = kl.accept() => {
-                        let Some((stream, peer)) = res else { break };
+                        // Transient accept error: back off and keep serving, do not kill the loop.
+                        let Some((stream, peer)) = res else {
+                            stats::log_err_rl("[exit] ktunnel accept error");
+                            sleep(Duration::from_millis(200)).await;
+                            continue;
+                        };
                         let Ok(permit) = conn_sem_k.clone().try_acquire_owned() else {
                             continue;
                         };
@@ -257,7 +267,10 @@ pub async fn run(cfg: ExitCfg) -> Result<()> {
                 tokio::select! {
                     _ = ctl_w.drain_notify.notified() => break,
                     res = wl.accept() => {
-                        let Ok((tcp, peer)) = res else { continue };
+                        let Ok((tcp, peer)) = res else {
+                            sleep(Duration::from_millis(200)).await;
+                            continue;
+                        };
                         let Ok(permit) = conn_sem_w.clone().try_acquire_owned() else { drop(tcp); continue; };
                         let (wl_c, cfg_c, pq_c, sr_c) = (wl.clone(), cfg_w.clone(), peer_quota_w.clone(), sreg_w.clone());
                         tokio::spawn(async move {
@@ -291,7 +304,10 @@ pub async fn run(cfg: ExitCfg) -> Result<()> {
                 tokio::select! {
                     _ = ctl_w.drain_notify.notified() => break,
                     res = wl.accept() => {
-                        let Ok((tcp, peer)) = res else { continue };
+                        let Ok((tcp, peer)) = res else {
+                            sleep(Duration::from_millis(200)).await;
+                            continue;
+                        };
                         let Ok(permit) = conn_sem_w.clone().try_acquire_owned() else { drop(tcp); continue; };
                         let (wl_c, cfg_c, pq_c, sr_c) = (wl.clone(), cfg_w.clone(), peer_quota_w.clone(), sreg_w.clone());
                         tokio::spawn(async move {
@@ -332,7 +348,11 @@ pub async fn run(cfg: ExitCfg) -> Result<()> {
                 tokio::select! {
                     _ = ctl_u.drain_notify.notified() => break,
                     res = ul.accept() => {
-                        let Some((stream, peer)) = res else { break };
+                        let Some((stream, peer)) = res else {
+                            stats::log_err_rl("[exit] udp accept error");
+                            sleep(Duration::from_millis(200)).await;
+                            continue;
+                        };
                         let Ok(permit) = conn_sem_u.clone().try_acquire_owned() else {
                             continue;
                         };
@@ -360,7 +380,17 @@ pub async fn run(cfg: ExitCfg) -> Result<()> {
                 return Ok(());
             }
             res = l.accept() => {
-                let (s, peer) = res?;
+                // CRITICAL: a transient accept error (EMFILE during a disconnect/CPU storm,
+                // EINTR, network flap) must NOT kill the whole Exit process. Log, back off,
+                // and keep serving; `res?` here took the entire tunnel down on one error.
+                let (s, peer) = match res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        stats::log_err_rl(&format!("[exit] accept: {e}"));
+                        sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
+                };
                 let Ok(pre_permit) = preauth_sem.clone().try_acquire_owned() else {
                     drop(s);
                     continue;

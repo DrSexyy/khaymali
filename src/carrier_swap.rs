@@ -460,7 +460,15 @@ impl ForeignSwapAgent {
 
     pub async fn serve_listener(self: Arc<Self>, listener: TcpListener) -> Result<()> {
         loop {
-            let (mut stream, _) = listener.accept().await?;
+            // Transient accept error must not silently kill the swap listener.
+            let (mut stream, _) = match listener.accept().await {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("[carrier-swap] accept: {e}");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+            };
             let agent = self.clone();
             tokio::spawn(async move {
                 let Ok(Some((method, path, headers, body))) = read_http_request(&mut stream, 65536).await else {

@@ -17,7 +17,7 @@ use crate::stats;
 use crate::transport::{self, AutoTransport, CamoTransport, TcpTransport, Transport};
 use crate::udp;
 use crate::util::{ip_prefix_key, PrefixKey};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering::Relaxed;
@@ -36,6 +36,66 @@ pub const BRIDGE_AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 pub const SOCKS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DRAIN_WINDOW: Duration = Duration::from_secs(15);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Actual bound SOCKS address (may differ from `--socks` when the requested port was
+/// busy and the fallback scan picked the next free one, or when `auto`/`:0` let the OS
+/// assign a port). Exposed to the resource panel / control plane.
+pub static SOCKS_ACTUAL: StdMutex<Option<String>> = StdMutex::new(None);
+
+/// The real SOCKS listen address (requested port may have been replaced by a fallback port).
+pub fn socks_actual() -> Option<String> {
+    SOCKS_ACTUAL.lock().unwrap().clone()
+}
+
+/// Global gate on concurrent on-demand (burst) Exit dials. Pool dialers are already
+/// bounded by their count + adaptive exponential backoff; the storm source is
+/// `acquire_inner`: every SOCKS client that finds the pool empty opens its own dial, so a
+/// disconnected Exit turns hundreds of clients into hundreds of parallel TCP+Camo+Noise
+/// handshakes burning CPU and file descriptors. 16 concurrent dials is plenty for a
+/// tunnel; excess dialers wait on the gate (the caller's own deadline still applies).
+static DIAL_GATE: Semaphore = Semaphore::const_new(16);
+
+/// Bind the SOCKS listener like a service: occupy the requested port, and if it is busy
+/// (or `auto`/port `0` was requested) take the next free port instead of crashing.
+/// Returns the listener; the caller logs `local_addr()` as the real port.
+async fn bind_socks_fallback(want: &str) -> Result<TcpListener> {
+    if want == "auto" || want.ends_with(":0") {
+        let ip = want
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .filter(|h| !h.is_empty())
+            .unwrap_or("127.0.0.1");
+        let addr = format!("{ip}:0");
+        let l = TcpListener::bind(&addr).await?;
+        eprintln!("[entry] SOCKS5 auto-port: OS assigned {}", l.local_addr()?);
+        return Ok(l);
+    }
+    match TcpListener::bind(want).await {
+        Ok(l) => Ok(l),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            let (host, port_s) = want
+                .rsplit_once(':')
+                .context("invalid --socks address (expected HOST:PORT or 'auto')")?;
+            let port: u16 = port_s.parse().context("invalid --socks port")?;
+            eprintln!(
+                "[entry] SOCKS5 port {want} busy ({e}); scanning for a free port..."
+            );
+            for p in port.saturating_add(1)..=port.saturating_add(64) {
+                let cand = format!("{host}:{p}");
+                match TcpListener::bind(&cand).await {
+                    Ok(l) => {
+                        eprintln!("[entry] SOCKS5 fallback port: {cand}");
+                        return Ok(l);
+                    }
+                    Err(e2) if e2.kind() == std::io::ErrorKind::AddrInUse => continue,
+                    Err(e2) => return Err(e2.into()),
+                }
+            }
+            bail!("SOCKS5 ports {want}..{} all busy", port.saturating_add(64));
+        }
+        Err(e) => Err(e.into()),
+    }
+}
 
 /// Dual-cap Bridge handshake limiter: global cap + per-prefix (/64, /24) cap (SPEC §1.2, §8 Test #2).
 pub struct BridgeHandshakeLimiter {
@@ -204,6 +264,8 @@ pub struct EntryCfg {
     pub camo: Option<CamoCfg>,
     pub metrics: Option<String>,
     pub control: Option<String>,
+    /// Optional HTTP resource panel (`--panel ADDR`, e.g. `127.0.0.1:9090`).
+    pub panel: Option<String>,
     pub require_channel_binding: bool,
     pub mux: bool,
     pub mux_carriers: usize,
@@ -440,6 +502,9 @@ pub async fn run(cfg: EntryCfg) -> Result<()> {
     if let Some(sock) = cfg.control.clone() {
         tokio::spawn(control::serve(sock, ctl.clone()));
     }
+    if let Some(p) = cfg.panel.clone() {
+        tokio::spawn(crate::panel::serve(p, "entry", Some(ctl.clone())));
+    }
 
     // Background idle pool keepalive sweeper: detects silently dropped NAT/DPI links
     // before any client stalls on acquire().
@@ -481,7 +546,10 @@ pub async fn run(cfg: EntryCfg) -> Result<()> {
                 tokio::select! {
                     _ = ctl_le.drain_notify.notified() => break,
                     res = el.accept() => {
-                        let Ok((s, peer)) = res else { continue };
+                        let Ok((s, peer)) = res else {
+                            sleep(Duration::from_millis(200)).await;
+                            continue;
+                        };
                         let Ok(permit) = active_exit_sem.clone().try_acquire_owned() else {
                             drop(s);
                             continue;
@@ -644,12 +712,18 @@ pub async fn run(cfg: EntryCfg) -> Result<()> {
                         Err(e) => {
                             stats::LINK_FAIL.fetch_add(1, Relaxed);
                             stats::log_err_rl(&format!("[entry] dial: {e}"));
+                            // Sleep on the adaptive (doubled + jittered) wait, but keep the
+                            // BASE deterministic: feeding the jittered value back as the base
+                            // compounds +-20% drift every round and corrupts the schedule.
                             let wait = adapt.next_backoff(backoff, Instant::now());
+                            backoff = (backoff * 2).clamp(
+                                adapt.tuning().backoff_min,
+                                adapt.tuning().backoff_max,
+                            );
                             tokio::select! {
                                 _ = sleep(wait) => {}
                                 _ = ctl.drain_notify.notified() => return,
                             }
-                            backoff = wait;
                         }
                     }
                 }
@@ -658,7 +732,10 @@ pub async fn run(cfg: EntryCfg) -> Result<()> {
         Some(Arc::new(DirectDialer {
             exits: exits.clone(),
             tx_impl,
-            burst_sem: Arc::new(Semaphore::new(256)),
+            // Bound on-demand (burst) dials; the global DIAL_GATE further limits how many
+            // of these actually run at once. 256 waiting dialers = hundreds of parked tasks
+            // burning scheduler cycles and FDs while the Exit is down.
+            burst_sem: Arc::new(Semaphore::new(64)),
         }))
     } else {
         None
@@ -785,7 +862,10 @@ pub async fn run(cfg: EntryCfg) -> Result<()> {
                         tokio::select! {
                             _ = ctl.drain_notify.notified() => break,
                             res = fl.accept() => {
-                                let Ok((c, peer)) = res else { continue };
+                                let Ok((c, peer)) = res else {
+                                    sleep(Duration::from_millis(200)).await;
+                                    continue;
+                                };
                                 if fstate.quota_reached() || !fstate.enabled.load(Relaxed) {
                                     drop(c);
                                     continue;
@@ -843,7 +923,10 @@ pub async fn run(cfg: EntryCfg) -> Result<()> {
                         tokio::select! {
                             _ = ctl.drain_notify.notified() => break,
                             res = usock.recv_from(&mut buf) => {
-                                let Ok((n, peer)) = res else { continue };
+                                let Ok((n, peer)) = res else {
+                                    sleep(Duration::from_millis(50)).await;
+                                    continue;
+                                };
                                 if fstate.quota_reached() || !fstate.enabled.load(Relaxed) || n == 0 {
                                     continue;
                                 }
@@ -906,10 +989,12 @@ pub async fn run(cfg: EntryCfg) -> Result<()> {
         None
     };
 
-    let l = TcpListener::bind(&cfg.socks).await?;
+    let l = bind_socks_fallback(&cfg.socks).await?;
+    let socks_actual = l.local_addr()?.to_string();
+    *SOCKS_ACTUAL.lock().unwrap() = Some(socks_actual.clone());
     eprintln!(
         "[entry] SOCKS5 (CONNECT + IPv4/IPv6 UDP ASSOCIATE) on {} (max_conns={MAX_SOCKS_CONNS})",
-        cfg.socks
+        socks_actual
     );
     loop {
         tokio::select! {
@@ -922,7 +1007,16 @@ pub async fn run(cfg: EntryCfg) -> Result<()> {
                 return Ok(());
             }
             res = l.accept() => {
-                let (c, _) = res?;
+                // A transient accept error (EMFILE under load / disconnect storm) must
+                // NOT kill the whole Entry process: log, back off, keep serving.
+                let (c, _) = match res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        stats::log_err_rl(&format!("[entry] socks accept: {e}"));
+                        sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
+                };
                 let active_now = stats::STREAMS_ACTIVE.load(Relaxed).max(0) as usize;
                 let dynamic_cap = adaptive.current_concurrency_cap().min(MAX_SOCKS_CONNS);
                 if active_now >= dynamic_cap {
@@ -1174,9 +1268,16 @@ async fn acquire_inner(
             Some(l)
         } else if let (true, Some(d)) = (allow_burst, direct) {
             if let Ok(bp) = d.burst_sem.clone().try_acquire_owned() {
+                // Global dial-storm gate (see DIAL_GATE): every SOCKS client would
+                // otherwise open its own Exit handshake while the pool is empty; with the
+                // Exit unreachable that is hundreds of concurrent handshakes burning CPU.
+                // The gate wait itself is bounded by the same outer timeout as the dial.
                 let dialed = timeout(
                     left.min(t.connect_timeout + t.handshake_timeout),
-                    dial(&d.exits, cfg, d.tx_impl.as_ref(), adaptive),
+                    async {
+                        let _g = DIAL_GATE.acquire().await.ok();
+                        dial(&d.exits, cfg, d.tx_impl.as_ref(), adaptive).await
+                    },
                 )
                 .await;
                 drop(bp);

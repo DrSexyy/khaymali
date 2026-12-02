@@ -13,7 +13,7 @@ use crate::stats;
 use crate::util::{root_check_code, sha256_hex};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{Notify, RwLock};
 
 pub struct ControlState {
@@ -99,6 +99,18 @@ impl ControlState {
     pub fn trigger_drain(&self) {
         self.draining.store(true, Relaxed);
         self.drain_notify.notify_waiters();
+    }
+
+    /// Run a control-plane request from an in-process component (resource panel).
+    #[cfg(unix)]
+    pub async fn request(self: &Arc<Self>, line: &str) -> String {
+        unix_impl::dispatch(line, self).await
+    }
+
+    /// Stub on platforms without the unix control plane.
+    #[cfg(not(unix))]
+    pub async fn request(self: &Arc<Self>, _line: &str) -> String {
+        "{\"ok\":false,\"error\":\"control_unavailable\"}\n".to_string()
     }
 }
 
@@ -210,7 +222,16 @@ mod unix_impl {
         s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r")
     }
 
-    async fn dispatch(line: &str, st: &ControlState) -> String {
+    /// SPEC §4: the control plane is read-only + `drain` only. Any RPC that would mutate
+    /// keys, allowlists, or destination policy is denied here (never dispatched).
+    fn deny_mutate(method: &str) -> String {
+        format!(
+            "{{\"ok\":false,\"error\":\"mutate_denied\",\"method\":\"{}\"}}\n",
+            esc_json(method)
+        )
+    }
+
+    pub(crate) async fn dispatch(line: &str, st: &ControlState) -> String {
         let method = extract_json_str(line, "method").unwrap_or_else(|| line.trim().to_string());
         match method.as_str() {
             "status" => {
@@ -541,10 +562,14 @@ mod unix_impl {
                     None => "{\"ok\":false,\"error\":\"adaptive_disabled\"}\n".to_string(),
                 }
             }
+            "resources.status" => crate::panel::resources_json(st.role, st.started),
             "drain" => {
                 st.trigger_drain();
                 "{\"ok\":true,\"draining\":true}\n".to_string()
             }
+            // SPEC §4 / §8 Test #10: mutating RPCs are explicitly denied (never executed).
+            "peers.add" | "peers.revoke" | "peers.remove" | "policy.set" | "keys.add"
+            | "keys.remove" | "exit.add" | "exit.remove" => deny_mutate(&method),
             _ => "{\"ok\":false,\"error\":\"unknown_method\"}\n".to_string(),
         }
     }
@@ -566,7 +591,12 @@ mod unix_impl {
         eprintln!("[control] unix://{path} (mode 0600, SO_PEERCRED enforced)");
         let sem = Arc::new(Semaphore::new(MAX_RPC_CONNS));
         loop {
-            let Ok((stream, _)) = listener.accept().await else { continue };
+            let Ok((stream, _)) = listener.accept().await else {
+                // Transient accept error (e.g. EMFILE under load): back off instead of
+                // spinning at 100% CPU on a permanently failing accept().
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            };
             if !peer_authorized(&stream) {
                 drop(stream);
                 continue;

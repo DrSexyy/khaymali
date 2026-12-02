@@ -51,7 +51,14 @@ pub fn tune(s: &TcpStream) {
     let ka = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(30))
         .with_interval(Duration::from_secs(10));
-    let _ = socket2::SockRef::from(s).set_tcp_keepalive(&ka);
+    let sock = socket2::SockRef::from(s);
+    let _ = sock.set_tcp_keepalive(&ka);
+    // Larger send/recv buffers raise the bandwidth-delay product ceiling on high-BDP
+    // paths (faster bulk transfer). Best-effort: kernel clamps to tcp_wmem/tcp_rmem max.
+    // 1 MiB per direction is a good default for a tunnel; memory is allocated lazily
+    // by the kernel only as the buffers actually fill.
+    let _ = sock.set_send_buffer_size(1024 * 1024);
+    let _ = sock.set_recv_buffer_size(1024 * 1024);
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, data: &[u8]) -> Result<()> {

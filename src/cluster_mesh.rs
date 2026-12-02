@@ -1027,7 +1027,15 @@ impl MeshNode {
     /// Serves `/_hc/hello`, `/_hc/beat`, and `/_hc/adopt` on an already-bound `TcpListener`.
     pub async fn serve_listener(self: Arc<Self>, listener: TcpListener) -> Result<()> {
         loop {
-            let (stream, peer_addr) = listener.accept().await?;
+            // Transient accept error must not silently kill the health listener.
+            let (stream, peer_addr) = match listener.accept().await {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("[cluster-mesh] accept: {e}");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+            };
             let node = self.clone();
             tokio::spawn(async move {
                 let _ = node.handle_http_conn(stream, peer_addr).await;

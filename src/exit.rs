@@ -44,6 +44,8 @@ pub struct ExitCfg {
     pub allow_private: bool,
     pub camo: Option<CamoCfg>,
     pub control: Option<String>,
+    /// Optional HTTP resource panel (`--panel ADDR`).
+    pub panel: Option<String>,
     pub tun: Option<String>,
     pub tun_cidr: Option<String>,
     pub reverse_entry: Option<String>,
@@ -121,6 +123,9 @@ pub async fn run(cfg: ExitCfg) -> Result<()> {
     let ctl = ControlState::with_runtime("exit", transport_name, None, None, None, cfg.allowed.clone());
     if let Some(sock) = cfg.control.clone() {
         tokio::spawn(control::serve(sock, ctl.clone()));
+    }
+    if let Some(p) = cfg.panel.clone() {
+        tokio::spawn(crate::panel::serve(p, "exit", Some(ctl.clone())));
     }
     control::spawn_signal_handler(ctl.clone());
 
@@ -229,7 +234,14 @@ pub async fn run(cfg: ExitCfg) -> Result<()> {
                 tokio::select! {
                     _ = ctl_k.drain_notify.notified() => break,
                     res = kl.accept() => {
-                        let Some((stream, peer)) = res else { break };
+                        // Transient accept error: back off and keep serving, do not kill the loop.
+                        let (stream, peer) = match res {
+                            Ok(v) => v,
+                            Err(e) => {
+                                crate::util::accept_error_pause(&e).await;
+                                continue;
+                            }
+                        };
                         let Ok(permit) = conn_sem_k.clone().try_acquire_owned() else {
                             continue;
                         };
@@ -339,7 +351,13 @@ pub async fn run(cfg: ExitCfg) -> Result<()> {
                 tokio::select! {
                     _ = ctl_u.drain_notify.notified() => break,
                     res = ul.accept() => {
-                        let Some((stream, peer)) = res else { break };
+                        let (stream, peer) = match res {
+                            Ok(v) => v,
+                            Err(e) => {
+                                crate::util::accept_error_pause(&e).await;
+                                continue;
+                            }
+                        };
                         let Ok(permit) = conn_sem_u.clone().try_acquire_owned() else {
                             continue;
                         };

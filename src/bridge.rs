@@ -31,6 +31,8 @@ pub struct BridgeCfg {
     pub camo: Option<CamoCfg>,
     pub metrics: Option<String>,
     pub control: Option<String>,
+    /// Optional HTTP resource panel (`--panel ADDR`).
+    pub panel: Option<String>,
     pub adapt: bool,
     pub adapt_state: Option<String>,
 }
@@ -92,6 +94,9 @@ pub async fn run(cfg: BridgeCfg) -> Result<()> {
     );
     if let Some(sock) = cfg.control.clone() {
         tokio::spawn(control::serve(sock, ctl.clone()));
+    }
+    if let Some(p) = cfg.panel.clone() {
+        tokio::spawn(crate::panel::serve(p, "bridge", Some(ctl.clone())));
     }
     control::spawn_signal_handler(ctl.clone());
 

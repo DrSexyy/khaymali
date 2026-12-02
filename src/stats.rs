@@ -66,6 +66,10 @@ pub static FALLBACK_ACTIVE: AtomicI64 = AtomicI64::new(0);
 pub static FALLBACK_EVICTED: AtomicU64 = AtomicU64::new(0);
 pub static BRIDGE_REPLAY_DROPPED: AtomicU64 = AtomicU64::new(0);
 pub static BRIDGE_HS_REJECTED: AtomicU64 = AtomicU64::new(0);
+/// Channel Binding (Entry<->Bridge) wire failures: MAC mismatch / bad length (active
+/// injection or corruption) and idle-timeout closes (stalled peer). Observable per SPEC §1.1.
+pub static BOUND_MAC_FAILURES: AtomicU64 = AtomicU64::new(0);
+pub static BOUND_IDLE_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 pub static LOGS_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
 pub static DECOY_UP: AtomicI64 = AtomicI64::new(-1);
 pub static DECOY_RTT_MS: AtomicU64 = AtomicU64::new(0);
@@ -248,6 +252,8 @@ pub fn render(exits: Option<&Exits>) -> String {
     line("fallback_evicted_total", FALLBACK_EVICTED.load(Relaxed) as i64);
     line("bridge_replay_dropped_total", BRIDGE_REPLAY_DROPPED.load(Relaxed) as i64);
     line("bridge_handshake_rejected_total", BRIDGE_HS_REJECTED.load(Relaxed) as i64);
+    line("bound_mac_failures_total", BOUND_MAC_FAILURES.load(Relaxed) as i64);
+    line("bound_idle_timeouts_total", BOUND_IDLE_TIMEOUTS.load(Relaxed) as i64);
     line("logs_suppressed_total", LOGS_SUPPRESSED.load(Relaxed) as i64);
     let decoy_up = DECOY_UP.load(Relaxed);
     if decoy_up >= 0 {

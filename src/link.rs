@@ -72,6 +72,12 @@ pub fn tune(s: &TcpStream) {
     let _ = sock.set_tcp_keepalive(&ka);
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let _ = sock.set_tcp_user_timeout(Some(KEEPALIVE_IDLE + KEEPALIVE_INTERVAL * KEEPALIVE_PROBES));
+    // Larger send/recv buffers raise the bandwidth-delay product ceiling on high-BDP
+    // paths (faster bulk transfer). Best-effort: kernel clamps to tcp_wmem/tcp_rmem max.
+    // 1 MiB per direction is a good default for a tunnel; memory is allocated lazily
+    // by the kernel only as the buffers actually fill.
+    let _ = sock.set_send_buffer_size(1024 * 1024);
+    let _ = sock.set_recv_buffer_size(1024 * 1024);
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, data: &[u8]) -> Result<()> {

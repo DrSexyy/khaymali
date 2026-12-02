@@ -13,7 +13,7 @@ use crate::stats;
 use crate::util::{root_check_code, sha256_hex};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{Notify, RwLock};
 
 pub struct ControlState {
@@ -99,6 +99,18 @@ impl ControlState {
     pub fn trigger_drain(&self) {
         self.draining.store(true, Relaxed);
         self.drain_notify.notify_waiters();
+    }
+
+    /// Run a control-plane request from an in-process component (resource panel).
+    #[cfg(unix)]
+    pub async fn request(self: &Arc<Self>, line: &str) -> String {
+        unix_impl::dispatch(line, self).await
+    }
+
+    /// Stub on platforms without the unix control plane.
+    #[cfg(not(unix))]
+    pub async fn request(self: &Arc<Self>, _line: &str) -> String {
+        "{\"ok\":false,\"error\":\"control_unavailable\"}\n".to_string()
     }
 }
 
@@ -260,7 +272,6 @@ mod unix_impl {
         s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r")
     }
 
-
     /// SPEC §24 / threat model: control plane is read-only inspection + `drain` only.
     /// Policy-mutating RPCs require `KHAYMALI_CONTROL_MUTATE=1` (opt-in for operators).
     fn mutate_allowed() -> bool {
@@ -276,7 +287,7 @@ mod unix_impl {
         )
     }
 
-    async fn dispatch(line: &str, st: &ControlState) -> String {
+    pub(crate) async fn dispatch(line: &str, st: &ControlState) -> String {
         let method = extract_json_str(line, "method").unwrap_or_else(|| line.trim().to_string());
         match method.as_str() {
             "status" => {
@@ -527,7 +538,8 @@ mod unix_impl {
                 None => "{\"ok\":false,\"error\":\"no_exits\"}\n".to_string(),
             },
             "pool.drain" | "pool.undrain" => {
-                if !mutate_allowed() { return deny_mutate(method); }
+                // E0308 fix: deny_mutate takes &str, not the owned String `method`.
+                if !mutate_allowed() { return deny_mutate(&method); }
                 let addr = extract_json_str(line, "addr").unwrap_or_default();
                 let on = method == "pool.drain";
                 match st.exits.as_ref() {
@@ -620,9 +632,20 @@ mod unix_impl {
                     None => "{\"ok\":false,\"error\":\"adaptive_disabled\"}\n".to_string(),
                 }
             }
+            "resources.status" => crate::panel::resources_json(st.role, st.started),
             "drain" => {
                 st.trigger_drain();
                 "{\"ok\":true,\"draining\":true}\n".to_string()
+            }
+            // SPEC §4 / §8 Test #10: mutating RPCs without an implementation are denied
+            // like every other policy mutation (respect the operator opt-in override).
+            "peers.add" | "peers.revoke" | "peers.remove" | "policy.set" | "keys.add"
+            | "keys.remove" | "exit.add" | "exit.remove" => {
+                if !mutate_allowed() {
+                    deny_mutate(&method)
+                } else {
+                    "{\"ok\":false,\"error\":\"not_implemented\"}\n".to_string()
+                }
             }
             _ => "{\"ok\":false,\"error\":\"unknown_method\"}\n".to_string(),
         }

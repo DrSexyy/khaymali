@@ -210,9 +210,9 @@ fn usage() {
                   --key HEX --allow ENTRY_PUB [--allow ...] [--allow-private]
                   [--tun IFNAME [--tun-cidr 10.200.0.1/30]]
                   [--camo-secret HEX --camo-fallback HOST:PORT [--camo-pad N]]
-                  [--metrics ADDR] [--control /run/khaymali/exit.sock]
+                  [--metrics ADDR] [--control /run/khaymali/exit.sock] [--panel ADDR]
 
-  khaymali entry  --key HEX --exit-pub EXIT_PUB [--socks ADDR] [--pool N] [--max-age SECS]
+  khaymali entry  --key HEX --exit-pub EXIT_PUB [--socks ADDR|auto] [--pool N] [--max-age SECS]
                   [--listen-exit ADDR] [--tun khaymali0]
                   [--mux-carriers N] [--no-mux] [--no-session-resume] [--pool-max N] [--no-adapt] [--adapt-state FILE|off]
                   [--bridge-listen ADDR --allow-bridge BRIDGE_PUB [--allow-bridge ...] [--require-channel-binding]]
@@ -224,10 +224,11 @@ fn usage() {
                   [--egress-bridge 127.0.0.1:1088] [--dial-mode auto|gre|public --dial-gre-addr IP:PORT --dial-public-addr IP:PORT]
                   [--camo-secret HEX --camo-sni NAME [--camo-pad N]]
                   [--forward 443,2052|SPEC [--forward ...]] [--metrics ADDR] [--control /run/khaymali/entry.sock]
+                  [--panel ADDR]
 
   khaymali bridge --key HEX --entry HOST:PORT --entry-pub ENTRY_PUB --exit HOST:PORT [--exit ...]
                   [--pool N] [--no-adapt] [--adapt-state FILE|off] [--camo-secret HEX --camo-sni NAME [--camo-pad N]]
-                  [--metrics ADDR] [--control /run/khaymali/bridge.sock]
+                  [--metrics ADDR] [--control /run/khaymali/bridge.sock] [--panel ADDR]
 
   khaymali tun    --key HEX --exit-pub EXIT_PUB --exit HOST:PORT|auto://HOST:PORT|udp://HOST:PORT
                   [--tun khaymali0] [--cidr 10.200.0.2/30] [--peer-ip 10.200.0.1]
@@ -1585,6 +1586,7 @@ action:     {}",
                 allow_private: a.flag("allow-private"),
                 camo,
                 control: a.get("control"),
+                panel: a.get("panel").or_else(|| std::env::var("KHAYMALI_PANEL").ok()),
                 tun: a.get("tun"),
                 tun_cidr: a.get("tun-cidr"),
                 reverse_entry: a.get("reverse-entry"),
@@ -1651,6 +1653,7 @@ action:     {}",
                 camo,
                 metrics: a.get("metrics"),
                 control: a.get("control"),
+                panel: a.get("panel").or_else(|| std::env::var("KHAYMALI_PANEL").ok()),
                 require_channel_binding: a.flag("require-channel-binding"),
                 mux: !a.flag("no-mux"),
                 mux_carriers: a.num("mux-carriers", 4),
@@ -1717,6 +1720,7 @@ action:     {}",
                 camo: a.camo(true)?,
                 metrics: a.get("metrics"),
                 control: a.get("control"),
+                panel: a.get("panel").or_else(|| std::env::var("KHAYMALI_PANEL").ok()),
                 adapt: !a.flag("no-adapt"),
                 adapt_state: adapt_state_path(&a, "bridge"),
             })

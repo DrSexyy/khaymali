@@ -460,7 +460,13 @@ impl ForeignSwapAgent {
 
     pub async fn serve_listener(self: Arc<Self>, listener: TcpListener) -> Result<()> {
         loop {
-            let (mut stream, _) = listener.accept().await?;
+            let (mut stream, _) = match listener.accept().await {
+                Ok(v) => v,
+                Err(e) => {
+                    crate::util::accept_error_pause(&e).await;
+                    continue;
+                }
+            };
             let agent = self.clone();
             tokio::spawn(async move {
                 let Ok(Some((method, path, headers, body))) = read_http_request(&mut stream, 65536).await else {

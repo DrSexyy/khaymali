@@ -1,3 +1,20 @@
+## Unreleased (after v0.23.0)
+
+Unverified: edited without a Rust toolchain. Run `cargo test --locked --lib` before use.
+
+### CPU/resource hardening, resource panel, dynamic SOCKS port (post-v0.23.0 merge)
+1. **E0308 compile fix**: `pool.drain|pool.undrain` passed the owned `String` to `deny_mutate(&str)`; now `deny_mutate(&method)`. All 13 call sites audited.
+2. **Dial-storm gate** (`entry::DIAL_GATE`, 16 permits, burst path only): with the Exit unreachable, every SOCKS client that found an empty pool opened its own hedged (×2) TCP+Camo+Noise handshake — hundreds of parallel handshakes burned CPU and FDs. Burst dials now queue on a 16-slot gate; the caller's own acquire deadline still applies. Pool dialers keep their own count+backoff bounds.
+3. **burst_sem 256 → 64**: fewer parked dialers while down.
+4. **Dialer backoff base fix**: the jittered wait was fed back as the next base, compounding ±20% drift every round; the base now doubles deterministically and only the sleep uses the adaptive jittered value (also integrates with `netwatch::sleep_or_wake`).
+5. **Bound-stream idle timeout** (`transport::BOUND_IDLE_TIMEOUT`, 180 s per read): a stalled/blackholed peer (or an attacker holding a forged header open) no longer pins a Bridge worker + Exit connection forever; healthy mux carriers ping every 15 s so they are unaffected. New counters `bound_mac_failures_total` (injection/corruption) and `bound_idle_timeouts_total`.
+6. **Accept-loop unification**: loops not covered by v0.23.0 (entry bridge-listen, forwards TCP accept, exit ktunnel/udp, rescue egress, panel) now use `util::accept_error_pause` instead of dying (`break`/`res?`) or spinning (`else { continue }`).
+7. **Dynamic SOCKS port** (`entry::bind_socks_fallback`): `--socks auto` / `:0` binds an OS-assigned port; a busy requested port falls back to the next free port (+1..+64). The real address is logged, exposed via `entry::socks_actual()`, the panel and `resources.status`.
+8. **Resource panel** (`panel.rs`, `--panel ADDR` on entry/exit/bridge, or `KHAYMALI_PANEL`): zero-dependency read-only HTTP dashboard — CPU%, RSS, FDs, threads, load, live up/down throughput, tunnel-health counters; `GET /` (RTL Persian dashboard, 2 s refresh), `/api/resources`, `/api/status` (control-plane passthrough), `/healthz`. New control RPC `resources.status` returns the same JSON for scripts/bots.
+9. **TCP buffer sizing** (`link::tune`): 1 MiB send/recv buffers on tunnel links raise the bandwidth-delay-product ceiling for fast transfers (kernel clamps to net.ipv4.tcp_{r,w}mem max, memory allocated lazily).
+
+Docs: `docs/CPU-PANEL-FA.md` (Persian).
+
 ## Unreleased (after v0.22.15)
 
 Unverified: edited without a Rust toolchain. Run `cargo test --locked --lib` (new `tz_tests` and `porthop::tests`) before use.
